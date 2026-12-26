@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: MPL-2.0
+.{
+    .name = .melos,
+    .version = "1.0.0",
+    .minimum_zig_version = "0.17.1",
+    .fingerprint = 0xc1dc267a63f8fb72,
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "bindings",
+        "include",
+        "src",
+        "integrations",
+        "tests",
+        "tools",
+        "CMakeLists.txt",
+        "LICENSE",
+        "README.md",
+    },
+}
