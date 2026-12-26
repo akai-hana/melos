@@ -1,0 +1,6 @@
+build/
+zig-out/
+.zig-cache/
+zig-cache/
+*.wav
+*.flac
