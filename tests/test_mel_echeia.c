@@ -1,21 +1,21 @@
 /* SPDX-License-Identifier: MPL-2.0 */
-#include "melos_echeia.h"
+#include "mel_echeia.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
 
-static int configure_sound(void *user, melos_runtime *runtime) {
+static int configure_sound(void *user, mel_runtime *runtime) {
     int *called = (int *)user;
     ++*called;
-    melos_patch patch;
-    melos_patch_default(&patch);
+    mel_patch patch;
+    mel_patch_default(&patch);
     patch.id = 1;
-    patch.kind = MELOS_PATCH_MODAL;
+    patch.kind = MEL_PATCH_MODAL;
     patch.base_freq = 330.0f;
     patch.duration_s = 0.3f;
     patch.gain = 0.5f;
-    if (melos_runtime_register_patch(runtime, &patch) != MELOS_OK) return -1;
+    if (mel_runtime_register_patch(runtime, &patch) != MEL_OK) return -1;
     return 0;
 }
 
@@ -26,10 +26,10 @@ static int has_energy(const float *buf, size_t n) {
 }
 
 int main(void) {
-    melos_echeia_adapter adapter;
+    mel_echeia_adapter adapter;
     memset(&adapter, 0, sizeof(adapter));
-    melos_echeia_config cfg;
-    melos_echeia_config_default(&cfg);
+    mel_echeia_config cfg;
+    mel_echeia_config_default(&cfg);
     cfg.max_block_frames = 128;
     cfg.preferred_block_frames = 64;
     int configured = 0;
@@ -41,7 +41,7 @@ int main(void) {
     echeia_cfg.backend = ECH_BACKEND_OFFLINE;
     echeia_cfg.sample_rate = 8000;
     echeia_cfg.buffer_frames = 64;
-    ech_renderer renderer = melos_echeia_renderer(&adapter);
+    ech_renderer renderer = mel_echeia_renderer(&adapter);
     ech *engine = ech_create_with_renderer(&echeia_cfg, &renderer);
     if (!engine || !adapter.runtime || configured != 1) {
         fprintf(stderr, "adapter init failed: %s\n",
@@ -73,13 +73,13 @@ int main(void) {
         return 1;
     }
 
-    melos_event ev;
+    mel_event ev;
     memset(&ev, 0, sizeof(ev));
-    ev.type = MELOS_EVENT_PLAY;
+    ev.type = MEL_EVENT_PLAY;
     ev.patch_id = 1;
     ev.velocity = 1.0f;
     ev.pitch = 1.0f;
-    if (melos_echeia_send(engine, &ev) != ECH_OK) {
+    if (mel_echeia_send(engine, &ev) != ECH_OK) {
         fprintf(stderr, "event send failed\n");
         return 1;
     }
@@ -102,14 +102,14 @@ int main(void) {
     }
 
     /* Timestamped events survive a zero-frame drain call. */
-    melos_event later;
+    mel_event later;
     memset(&later, 0, sizeof(later));
-    later.type = MELOS_EVENT_PLAY;
+    later.type = MEL_EVENT_PLAY;
     later.patch_id = 1;
     later.velocity = 1.0f;
     later.pitch = 1.5f;
     later.timestamp_ns = 1200000000ull;
-    if (melos_echeia_send(engine, &later) != ECH_OK) return 1;
+    if (mel_echeia_send(engine, &later) != ECH_OK) return 1;
     float dummy[2] = {0};
     if (ech_offline_render(engine, dummy, 0, 1000000000ull) != ECH_OK) return 1;
     if (ech_offline_render(engine, out, 64, 2000000000ull) != ECH_OK) return 1;
@@ -119,18 +119,18 @@ int main(void) {
     }
 
     /* Runtime controls remain reachable while active. */
-    melos_runtime *rt = melos_echeia_runtime(&adapter);
+    mel_runtime *rt = mel_echeia_runtime(&adapter);
     if (!rt) {
         fprintf(stderr, "runtime accessor returned NULL\n");
         return 1;
     }
-    melos_runtime_set_control(rt, MELOS_CONTROL_INTENSITY, 0.5f);
+    mel_runtime_set_control(rt, MEL_CONTROL_ENERGY, 0.5f);
 
     ech_destroy(engine);
     if (adapter.runtime != NULL) {
         fprintf(stderr, "adapter runtime was not destroyed\n");
         return 1;
     }
-    printf("melos Echeia adapter tests passed\n");
+    printf("Melos Echeia adapter tests passed\n");
     return 0;
 }

@@ -5,7 +5,7 @@
  * FLAC is intentionally not linked into the core; convert the WAV with:
  *   flac --best --keep-foreign-metadata baked.wav
  */
-#include "melos.h"
+#include "mel.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -67,38 +67,38 @@ static int write_wav(const char *path, uint32_t rate, uint32_t frames,
     return ok;
 }
 
-static int configure_demo(melos_runtime *rt, uint32_t seed) {
-    melos_patch sub;
-    melos_patch_default(&sub);
-    sub.id = 1;
-    sub.kind = MELOS_PATCH_MODAL;
-    sub.flags = MELOS_PATCH_FLAG_MUSIC;
-    sub.partial_count = 2;
-    sub.base_freq = 55.0f;
-    sub.duration_s = 1.2f;
-    sub.gain = 0.28f;
-    sub.decay = 0.8f;
-    sub.seed = seed + 1u;
-    if (melos_runtime_register_patch(rt, &sub) != MELOS_OK) return 0;
+static int configure_demo(mel_runtime *rt, uint32_t seed) {
+    mel_patch bass;
+    mel_patch_default(&bass);
+    bass.id = 1;
+    bass.kind = MEL_PATCH_MODAL;
+    bass.flags = MEL_PATCH_FLAG_MUSIC;
+    bass.partial_count = 2;
+    bass.base_freq = 55.0f;
+    bass.duration_s = 1.2f;
+    bass.gain = 0.28f;
+    bass.decay = 0.8f;
+    bass.seed = seed + 1u;
+    if (mel_runtime_register_patch(rt, &bass) != MEL_OK) return 0;
 
-    melos_patch arp;
-    melos_patch_default(&arp);
+    mel_patch arp;
+    mel_patch_default(&arp);
     arp.id = 2;
-    arp.kind = MELOS_PATCH_TONE;
-    arp.flags = MELOS_PATCH_FLAG_MUSIC;
+    arp.kind = MEL_PATCH_TONE;
+    arp.flags = MEL_PATCH_FLAG_MUSIC;
     arp.base_freq = 220.0f;
     arp.duration_s = 0.22f;
     arp.gain = 0.18f;
     arp.brightness = 0.55f;
     arp.ratio = 2.0f;
     arp.seed = seed + 2u;
-    if (melos_runtime_register_patch(rt, &arp) != MELOS_OK) return 0;
+    if (mel_runtime_register_patch(rt, &arp) != MEL_OK) return 0;
 
-    melos_patch pad;
-    melos_patch_default(&pad);
+    mel_patch pad;
+    mel_patch_default(&pad);
     pad.id = 3;
-    pad.kind = MELOS_PATCH_TONE;
-    pad.flags = MELOS_PATCH_FLAG_MUSIC;
+    pad.kind = MEL_PATCH_TONE;
+    pad.flags = MEL_PATCH_FLAG_MUSIC;
     pad.base_freq = 110.0f;
     pad.duration_s = 2.4f;
     pad.attack_s = 0.35f;
@@ -106,55 +106,55 @@ static int configure_demo(melos_runtime *rt, uint32_t seed) {
     pad.brightness = 0.25f;
     pad.ratio = 1.0f;
     pad.seed = seed + 3u;
-    if (melos_runtime_register_patch(rt, &pad) != MELOS_OK) return 0;
+    if (mel_runtime_register_patch(rt, &pad) != MEL_OK) return 0;
 
-    melos_patch perc;
-    melos_patch_default(&perc);
+    mel_patch perc;
+    mel_patch_default(&perc);
     perc.id = 4;
-    perc.kind = MELOS_PATCH_NOISE;
-    perc.flags = MELOS_PATCH_FLAG_MUSIC;
+    perc.kind = MEL_PATCH_NOISE;
+    perc.flags = MEL_PATCH_FLAG_MUSIC;
     perc.base_freq = 1800.0f;
     perc.duration_s = 0.08f;
     perc.gain = 0.15f;
     perc.decay = 1.5f;
     perc.seed = seed + 4u;
-    if (melos_runtime_register_patch(rt, &perc) != MELOS_OK) return 0;
+    if (mel_runtime_register_patch(rt, &perc) != MEL_OK) return 0;
 
-    melos_layer_config layers[4];
+    mel_layer_config layers[4];
     memset(layers, 0, sizeof(layers));
     layers[0].patch_id = 1;
-    layers[0].role = MELOS_LAYER_SUB;
+    layers[0].role = MEL_LAYER_BASS;
     layers[0].step_mask = 0x1111u;
     layers[0].steps = 16;
     layers[0].gain = 0.9f;
     layers[0].base_freq = 55.0f;
-    layers[0].min_intensity = 0.0f;
+    layers[0].min_energy = 0.0f;
     layers[1].patch_id = 2;
-    layers[1].role = MELOS_LAYER_ARP;
+    layers[1].role = MEL_LAYER_ARP;
     layers[1].step_mask = 0x5555u;
     layers[1].steps = 16;
     layers[1].gain = 0.85f;
     layers[1].base_freq = 220.0f;
-    layers[1].min_intensity = 0.25f;
+    layers[1].min_energy = 0.25f;
     layers[2].patch_id = 3;
-    layers[2].role = MELOS_LAYER_PAD;
+    layers[2].role = MEL_LAYER_PAD;
     layers[2].step_mask = 0x0001u;
     layers[2].steps = 16;
     layers[2].gain = 0.8f;
     layers[2].base_freq = 110.0f;
-    layers[2].min_intensity = 0.1f;
+    layers[2].min_energy = 0.1f;
     layers[3].patch_id = 4;
-    layers[3].role = MELOS_LAYER_PERC;
+    layers[3].role = MEL_LAYER_PERC;
     layers[3].step_mask = 0x8888u;
     layers[3].steps = 16;
     layers[3].gain = 0.7f;
     layers[3].base_freq = 1800.0f;
-    layers[3].min_intensity = 0.45f;
-    if (melos_runtime_configure_score(rt, 128.0f, 4, 4, layers, 4) != MELOS_OK)
+    layers[3].min_energy = 0.45f;
+    if (mel_runtime_configure_score(rt, 128.0f, 4, 4, layers, 4) != MEL_OK)
         return 0;
 
-    melos_effects_config fx;
-    melos_effects_config_default(&fx);
+    mel_effects_config fx;
+    mel_effects_config_default(&fx);
     fx.delay_time_s = 0.28f;
     fx.delay_feedback = 0.32f;
     fx.delay_mix = 0.18f;
@@ -165,12 +165,12 @@ static int configure_demo(melos_runtime *rt, uint32_t seed) {
     fx.duck_release_s = 0.35f;
     fx.music_gain = 0.9f;
     fx.sfx_gain = 1.0f;
-    return melos_runtime_configure_effects(rt, &fx) == MELOS_OK;
+    return mel_runtime_configure_effects(rt, &fx) == MEL_OK;
 }
 
 static void usage(void) {
     fprintf(stderr,
-            "usage: melos_bake --out FILE [--rate 48000] [--seconds 12] "
+            "usage: mel_bake --out FILE [--rate 48000] [--seconds 12] "
             "[--seed 1] [--float]\n");
 }
 
@@ -206,30 +206,30 @@ int main(int argc, char **argv) {
         return 2;
     }
     uint32_t frames = (uint32_t)llround(seconds * (double)rate);
-    melos_runtime_config cfg;
-    melos_runtime_config_default(&cfg);
+    mel_runtime_config cfg;
+    mel_runtime_config_default(&cfg);
     cfg.seed = seed;
     cfg.max_voices = 32;
     cfg.sample_rate = rate;
     char err[128];
-    melos_runtime *rt = melos_runtime_create(&cfg, rate, err, sizeof(err));
+    mel_runtime *rt = mel_runtime_create(&cfg, rate, err, sizeof(err));
     if (!rt) {
-        fprintf(stderr, "melos_bake: create failed: %s\n", err);
+        fprintf(stderr, "mel_bake: create failed: %s\n", err);
         return 1;
     }
     if (!configure_demo(rt, seed)) {
-        fprintf(stderr, "melos_bake: demo configuration failed\n");
-        melos_runtime_destroy(rt);
+        fprintf(stderr, "mel_bake: demo configuration failed\n");
+        mel_runtime_destroy(rt);
         return 1;
     }
-    melos_runtime_set_control(rt, MELOS_CONTROL_INTENSITY, 0.75f);
-    melos_runtime_set_control(rt, MELOS_CONTROL_COMBAT, 0.3f);
-    melos_runtime_set_control(rt, MELOS_CONTROL_SPEED, 0.6f);
+    mel_runtime_set_control(rt, MEL_CONTROL_ENERGY, 0.75f);
+    mel_runtime_set_control(rt, MEL_CONTROL_MOD_2, 0.3f);
+    mel_runtime_set_control(rt, MEL_CONTROL_MOD_3, 0.6f);
 
     float *mix = (float *)malloc((size_t)frames * 2u * sizeof(float));
     if (!mix) {
-        fprintf(stderr, "melos_bake: out of memory\n");
-        melos_runtime_destroy(rt);
+        fprintf(stderr, "mel_bake: out of memory\n");
+        mel_runtime_destroy(rt);
         return 1;
     }
     const uint32_t block = 512u;
@@ -239,11 +239,11 @@ int main(int argc, char **argv) {
         uint32_t n = frames - (uint32_t)index;
         if (n > block) n = block;
         uint64_t anchor = index * 1000000000ull / rate;
-        if (melos_runtime_render(rt, block_buf, n, index, anchor, 1.0f) !=
-            MELOS_OK) {
-            fprintf(stderr, "melos_bake: render failed\n");
+        if (mel_runtime_render(rt, block_buf, n, index, anchor, 1.0f) !=
+            MEL_OK) {
+            fprintf(stderr, "mel_bake: render failed\n");
             free(mix);
-            melos_runtime_destroy(rt);
+            mel_runtime_destroy(rt);
             return 1;
         }
         memcpy(mix + (size_t)index * 2u, block_buf,
@@ -251,15 +251,15 @@ int main(int argc, char **argv) {
         index += n;
     }
     int ok = write_wav(out_path, rate, frames, mix, use_float);
-    melos_runtime_stats stats;
-    melos_runtime_get_stats(rt, &stats);
+    mel_runtime_stats stats;
+    mel_runtime_get_stats(rt, &stats);
     free(mix);
-    melos_runtime_destroy(rt);
+    mel_runtime_destroy(rt);
     if (!ok) {
-        fprintf(stderr, "melos_bake: could not write %s\n", out_path);
+        fprintf(stderr, "mel_bake: could not write %s\n", out_path);
         return 1;
     }
-    printf("melos_bake: wrote %s (%u frames, %u Hz, active_voices=%u, "
+    printf("mel_bake: wrote %s (%u frames, %u Hz, active_voices=%u, "
            "dropped_events=%llu)\n",
            out_path, frames, rate, stats.active_voices,
            (unsigned long long)stats.dropped_events);

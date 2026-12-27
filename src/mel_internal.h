@@ -1,34 +1,43 @@
 /* SPDX-License-Identifier: MPL-2.0 */
-#ifndef MELOS_INTERNAL_H
-#define MELOS_INTERNAL_H
+#ifndef MEL_INTERNAL_H
+#define MEL_INTERNAL_H
 
-#include "melos.h"
+#include "mel.h"
 
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 
-#define MELOS_PATCH_SLOTS 16u
-#define MELOS_SAMPLE_SLOTS 8u
-#define MELOS_LAYER_SLOTS 8u
-#define MELOS_DELAY_MAX_SAMPLES 192001u
-#define MELOS_CHORUS_MAX_SAMPLES 4096u
-#define MELOS_EVENT_MASK (MELOS_EVENT_QUEUE_CAPACITY - 1u)
-#define MELOS_DENORMAL_FLOOR 1.0e-30f
-#define MELOS_PRIORITY_MUSIC (-1000)
+#define MEL_PATCH_SLOTS MEL_MAX_PATCHES
+#define MEL_SAMPLE_SLOTS MEL_MAX_SAMPLES
+#define MEL_LAYER_SLOTS MEL_MAX_LAYERS
 
-typedef struct melos_queued_event {
-    melos_event event;
+_Static_assert(MEL_EVENT_QUEUE_CAPACITY >= 2u &&
+               (MEL_EVENT_QUEUE_CAPACITY & (MEL_EVENT_QUEUE_CAPACITY - 1u)) == 0u,
+               "MEL_EVENT_QUEUE_CAPACITY must be a power of two");
+_Static_assert(MEL_MAX_VOICES > 0u, "MEL_MAX_VOICES must be positive");
+_Static_assert(MEL_MAX_PARTIALS > 0u, "MEL_MAX_PARTIALS must be positive");
+_Static_assert(MEL_MAX_STEPS <= 32u, "MEL_MAX_STEPS cannot exceed 32");
+_Static_assert(MEL_MAX_EVENT_PARAMS >= 3u,
+               "MEL_MAX_EVENT_PARAMS must be at least 3");
+#define MEL_DELAY_MAX_SAMPLES 192001u
+#define MEL_CHORUS_MAX_SAMPLES 4096u
+#define MEL_EVENT_MASK (MEL_EVENT_QUEUE_CAPACITY - 1u)
+#define MEL_DENORMAL_FLOOR 1.0e-30f
+#define MEL_PRIORITY_MUSIC (-1000)
+
+typedef struct mel_queued_event {
+    mel_event event;
     uint32_t generation;
     uint32_t epoch;
-} melos_queued_event;
+} mel_queued_event;
 
-typedef struct melos_pending_event {
-    melos_event event;
+typedef struct mel_pending_event {
+    mel_event event;
     uint64_t target_frame;
-} melos_pending_event;
+} mel_pending_event;
 
-typedef struct melos_voice {
+typedef struct mel_voice {
     int active;
     int music;
     int spatial;
@@ -36,7 +45,7 @@ typedef struct melos_voice {
     uint32_t kind;
     uint32_t flags;
     uint32_t sample_id;
-    const melos_sample *sample;
+    const mel_sample *sample;
     uint32_t seed;
     uint32_t rng;
     uint32_t serial;
@@ -52,7 +61,7 @@ typedef struct melos_voice {
     float index;
     float base_freq;
     float pitch;
-    float phase[MELOS_MAX_PARTIALS];
+    float phase[MEL_MAX_PARTIALS];
     float filter_state;
     float filter_state2;
     float sample_pos;
@@ -60,19 +69,24 @@ typedef struct melos_voice {
     float last_r;
     float position[3];
     int32_t block_source;
-} melos_voice;
+    mel_generator_fn generator;
+    void *generator_user;
+    float generator_state[MEL_GENERATOR_STATE_SIZE];
+} mel_voice;
 
-typedef struct melos_layer_slot {
+typedef struct mel_layer_slot {
     uint32_t patch_id;
     uint32_t role;
     uint32_t step_mask;
     uint32_t steps;
     float gain;
     float base_freq;
-    float min_intensity;
-} melos_layer_slot;
+    float min_energy;
+    uint32_t pattern_b_mask;
+    uint32_t pattern_b_every_bars;
+} mel_layer_slot;
 
-struct melos_runtime {
+struct mel_runtime {
     uint32_t max_voices;
     uint32_t max_music_voices;
     uint32_t sample_rate;
@@ -81,12 +95,14 @@ struct melos_runtime {
     uint32_t local_epoch;
     float master_gain;
     float control_smoothing_s;
+    mel_step_callback step_callback;
+    void *step_user;
 
-    melos_patch patches[MELOS_PATCH_SLOTS];
+    mel_patch patches[MEL_PATCH_SLOTS];
     uint32_t patch_count;
-    melos_sample samples[MELOS_SAMPLE_SLOTS];
+    mel_sample samples[MEL_SAMPLE_SLOTS];
     uint32_t sample_count;
-    melos_layer_slot layers[MELOS_LAYER_SLOTS];
+    mel_layer_slot layers[MEL_LAYER_SLOTS];
     uint32_t layer_count;
     float bpm;
     uint32_t beats_per_bar;
@@ -96,7 +112,7 @@ struct melos_runtime {
     double score_frames;
     int score_started;
 
-    melos_effects_config fx;
+    mel_effects_config fx;
     int fx_configured;
     float *delay_l;
     float *delay_r;
@@ -114,20 +130,20 @@ struct melos_runtime {
     float comp_env;
     float master_smooth;
 
-    melos_voice voices[MELOS_MAX_VOICES];
+    mel_voice voices[MEL_MAX_VOICES];
     uint32_t next_serial;
     _Atomic uint32_t active_voice_count;
 
     _Atomic uint32_t event_tail;
     _Atomic uint32_t event_head;
-    melos_queued_event queue[MELOS_EVENT_QUEUE_CAPACITY];
-    melos_pending_event pending[MELOS_PENDING_EVENTS];
+    mel_queued_event queue[MEL_EVENT_QUEUE_CAPACITY];
+    mel_pending_event pending[MEL_PENDING_EVENTS];
     uint32_t pending_count;
     _Atomic uint32_t pending_event_count;
 
-    _Atomic uint32_t control_bits[MELOS_CONTROL_COUNT];
-    float controls[MELOS_CONTROL_COUNT];
-    float control_target[MELOS_CONTROL_COUNT];
+    _Atomic uint32_t control_bits[MEL_CONTROL_COUNT];
+    float controls[MEL_CONTROL_COUNT];
+    float control_target[MEL_CONTROL_COUNT];
     _Atomic int paused;
     _Atomic uint32_t generation;
     _Atomic uint32_t reset_seed;
@@ -143,7 +159,7 @@ struct melos_runtime {
     _Atomic uint32_t dropped_future_events;
 };
 
-static inline uint32_t melos_float_bits(float value) {
+static inline uint32_t mel_float_bits(float value) {
     union {
         float f;
         uint32_t u;
@@ -152,7 +168,7 @@ static inline uint32_t melos_float_bits(float value) {
     return v.u;
 }
 
-static inline float melos_bits_float(uint32_t bits) {
+static inline float mel_bits_float(uint32_t bits) {
     union {
         float f;
         uint32_t u;
@@ -161,18 +177,18 @@ static inline float melos_bits_float(uint32_t bits) {
     return v.f;
 }
 
-static inline float melos_clampf(float value, float lo, float hi) {
+static inline float mel_clampf(float value, float lo, float hi) {
     return value < lo ? lo : (value > hi ? hi : value);
 }
 
-static inline float melos_sanitize(float value) {
+static inline float mel_sanitize(float value) {
     if (!(value == value)) return 0.0f;
     if (value > 3.402823466e+38f || value < -3.402823466e+38f) return 0.0f;
-    if (value > -MELOS_DENORMAL_FLOOR && value < MELOS_DENORMAL_FLOOR) return 0.0f;
+    if (value > -MEL_DENORMAL_FLOOR && value < MEL_DENORMAL_FLOOR) return 0.0f;
     return value;
 }
 
-static inline float melos_rand(uint32_t *state) {
+static inline float mel_rand(uint32_t *state) {
     uint32_t x = *state;
     if (x == 0) x = 0x9e3779b9u;
     x ^= x << 13;
@@ -182,7 +198,7 @@ static inline float melos_rand(uint32_t *state) {
     return ((float)(x >> 8) / 16777215.0f) * 2.0f - 1.0f;
 }
 
-static inline uint32_t melos_hash_u32(uint32_t x) {
+static inline uint32_t mel_hash_u32(uint32_t x) {
     x ^= x >> 16;
     x *= 0x7feb352du;
     x ^= x >> 15;
@@ -191,7 +207,7 @@ static inline uint32_t melos_hash_u32(uint32_t x) {
     return x ? x : 1u;
 }
 
-void melos_voice_sample(melos_voice *voice, const melos_sample *sample,
+void mel_voice_sample(mel_voice *voice, const mel_sample *sample,
                         uint32_t sample_rate, float dt, float *out_l,
                         float *out_r);
 

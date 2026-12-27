@@ -4,11 +4,11 @@
  * sample-clocked adaptive score, continuous control smoothing, non-spatial
  * effects, and final stereo mix.
  *
- * melos_runtime_render() and melos_runtime_render_buses() use only bounded
+ * mel_runtime_render() and mel_runtime_render_buses() use only bounded
  * stack storage and preallocated runtime state. They do not allocate, lock,
  * log, or perform I/O.
  */
-#include "melos_internal.h"
+#include "mel_internal.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -19,29 +19,48 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-typedef struct melos_split_ctx {
+typedef struct mel_split_ctx {
     int enabled;
     float *dry_mono;
     uint32_t max_sources;
-    melos_source_block *info;
+    mel_source_block *info;
     uint32_t frames;
     uint32_t next_slot;
-} melos_split_ctx;
+} mel_split_ctx;
 
 static float sanitize_control(uint32_t control, float value) {
     if (!(value == value)) value = 0.0f;
     if (value > 3.402823466e+38f || value < -3.402823466e+38f) value = 0.0f;
     switch (control) {
-        case MELOS_CONTROL_MASTER_GAIN:
-            return melos_clampf(value, 0.0f, 8.0f);
-        case MELOS_CONTROL_MUSIC_GAIN:
-            return melos_clampf(value, 0.0f, 2.0f);
+        case MEL_CONTROL_MASTER_GAIN:
+            return mel_clampf(value, 0.0f, 8.0f);
+        case MEL_CONTROL_MUSIC_GAIN:
+            return mel_clampf(value, 0.0f, 2.0f);
         default:
-            return melos_clampf(value, 0.0f, 1.0f);
+            return mel_clampf(value, 0.0f, 1.0f);
     }
 }
 
-void melos_runtime_config_default(melos_runtime_config *config) {
+void mel_get_limits(mel_limits *limits) {
+    if (!limits) return;
+    memset(limits, 0, sizeof(*limits));
+    limits->abi_version = MEL_ABI_VERSION;
+    limits->max_voices = MEL_MAX_VOICES;
+    limits->max_patches = MEL_MAX_PATCHES;
+    limits->max_samples = MEL_MAX_SAMPLES;
+    limits->max_layers = MEL_MAX_LAYERS;
+    limits->max_partials = MEL_MAX_PARTIALS;
+    limits->max_event_params = MEL_MAX_EVENT_PARAMS;
+    limits->max_steps = MEL_MAX_STEPS;
+    limits->event_queue_capacity = MEL_EVENT_QUEUE_CAPACITY;
+    limits->pending_events = MEL_PENDING_EVENTS;
+    limits->drain_budget = MEL_DRAIN_BUDGET;
+    limits->sample_rate_min = MEL_SAMPLE_RATE_MIN;
+    limits->sample_rate_max = MEL_SAMPLE_RATE_MAX;
+    limits->default_block_frames = MEL_DEFAULT_BLOCK_FRAMES;
+}
+
+void mel_runtime_config_default(mel_runtime_config *config) {
     if (!config) return;
     memset(config, 0, sizeof(*config));
     config->max_voices = 32;
@@ -50,12 +69,14 @@ void melos_runtime_config_default(melos_runtime_config *config) {
     config->sample_rate = 48000;
     config->master_gain = 1.0f;
     config->control_smoothing_s = 0.03f;
+    config->step_callback = NULL;
+    config->step_user = NULL;
 }
 
-void melos_patch_default(melos_patch *patch) {
+void mel_patch_default(mel_patch *patch) {
     if (!patch) return;
     memset(patch, 0, sizeof(*patch));
-    patch->kind = MELOS_PATCH_MODAL;
+    patch->kind = MEL_PATCH_MODAL;
     patch->partial_count = 3;
     patch->base_freq = 440.0f;
     patch->duration_s = 0.5f;
@@ -68,7 +89,7 @@ void melos_patch_default(melos_patch *patch) {
     patch->seed = 1;
 }
 
-void melos_effects_config_default(melos_effects_config *config) {
+void mel_effects_config_default(mel_effects_config *config) {
     if (!config) return;
     config->delay_time_s = 0.18f;
     config->delay_feedback = 0.25f;
@@ -80,16 +101,18 @@ void melos_effects_config_default(melos_effects_config *config) {
     config->duck_release_s = 0.16f;
     config->music_gain = 0.75f;
     config->sfx_gain = 0.85f;
+    config->compressor_threshold = 0.6f;
+    config->compressor_ratio = 4.0f;
 }
 
-static melos_patch *find_patch(melos_runtime *runtime, uint32_t id) {
+static mel_patch *find_patch(mel_runtime *runtime, uint32_t id) {
     for (uint32_t i = 0; i < runtime->patch_count; ++i) {
         if (runtime->patches[i].id == id) return &runtime->patches[i];
     }
     return NULL;
 }
 
-static const melos_patch *find_patch_const(const melos_runtime *runtime,
+static const mel_patch *find_patch_const(const mel_runtime *runtime,
                                            uint32_t id) {
     for (uint32_t i = 0; i < runtime->patch_count; ++i) {
         if (runtime->patches[i].id == id) return &runtime->patches[i];
@@ -97,7 +120,7 @@ static const melos_patch *find_patch_const(const melos_runtime *runtime,
     return NULL;
 }
 
-static const melos_sample *find_sample(const melos_runtime *runtime,
+static const mel_sample *find_sample(const mel_runtime *runtime,
                                        uint32_t id) {
     for (uint32_t i = 0; i < runtime->sample_count; ++i) {
         if (runtime->samples[i].id == id) return &runtime->samples[i];
@@ -105,7 +128,7 @@ static const melos_sample *find_sample(const melos_runtime *runtime,
     return NULL;
 }
 
-static uint32_t count_active(const melos_runtime *runtime) {
+static uint32_t count_active(const mel_runtime *runtime) {
     uint32_t count = 0;
     for (uint32_t i = 0; i < runtime->max_voices; ++i) {
         if (runtime->voices[i].active) ++count;
@@ -113,7 +136,7 @@ static uint32_t count_active(const melos_runtime *runtime) {
     return count;
 }
 
-static uint32_t count_active_music(const melos_runtime *runtime) {
+static uint32_t count_active_music(const mel_runtime *runtime) {
     uint32_t count = 0;
     for (uint32_t i = 0; i < runtime->max_voices; ++i) {
         if (runtime->voices[i].active && runtime->voices[i].music) ++count;
@@ -121,8 +144,8 @@ static uint32_t count_active_music(const melos_runtime *runtime) {
     return count;
 }
 
-static void clear_all_voices(melos_runtime *runtime) {
-    for (uint32_t i = 0; i < MELOS_MAX_VOICES; ++i) {
+static void clear_all_voices(mel_runtime *runtime) {
+    for (uint32_t i = 0; i < MEL_MAX_VOICES; ++i) {
         runtime->voices[i].active = 0;
         runtime->voices[i].block_source = -1;
     }
@@ -130,7 +153,7 @@ static void clear_all_voices(melos_runtime *runtime) {
                           memory_order_relaxed);
 }
 
-static void clear_fx_buffers(melos_runtime *runtime) {
+static void clear_fx_buffers(mel_runtime *runtime) {
     if (runtime->delay_l && runtime->delay_cap) {
         memset(runtime->delay_l, 0,
                (size_t)runtime->delay_cap * sizeof(float));
@@ -149,7 +172,7 @@ static void clear_fx_buffers(melos_runtime *runtime) {
     runtime->comp_env = 0.0f;
 }
 
-static void reset_state(melos_runtime *runtime, uint32_t seed) {
+static void reset_state(mel_runtime *runtime, uint32_t seed) {
     clear_all_voices(runtime);
     runtime->pending_count = 0;
     atomic_store_explicit(&runtime->pending_event_count, 0,
@@ -165,28 +188,28 @@ static void reset_state(melos_runtime *runtime, uint32_t seed) {
     clear_fx_buffers(runtime);
 }
 
-melos_runtime *melos_runtime_create(const melos_runtime_config *config,
+mel_runtime *mel_runtime_create(const mel_runtime_config *config,
                                     uint32_t sample_rate, char *err,
                                     size_t err_cap) {
-    melos_runtime_config defaults;
+    mel_runtime_config defaults;
     if (!config) {
-        melos_runtime_config_default(&defaults);
+        mel_runtime_config_default(&defaults);
         config = &defaults;
     }
     if (sample_rate == 0) sample_rate = config->sample_rate;
-    if (sample_rate < MELOS_SAMPLE_RATE_MIN ||
-        sample_rate > MELOS_SAMPLE_RATE_MAX) {
-        if (err && err_cap) snprintf(err, err_cap, "melos: unsupported sample rate");
+    if (sample_rate < MEL_SAMPLE_RATE_MIN ||
+        sample_rate > MEL_SAMPLE_RATE_MAX) {
+        if (err && err_cap) snprintf(err, err_cap, "mel: unsupported sample rate");
         return NULL;
     }
-    melos_runtime *runtime = (melos_runtime *)calloc(1, sizeof(*runtime));
+    mel_runtime *runtime = (mel_runtime *)calloc(1, sizeof(*runtime));
     if (!runtime) {
-        if (err && err_cap) snprintf(err, err_cap, "melos: out of memory");
+        if (err && err_cap) snprintf(err, err_cap, "mel: out of memory");
         return NULL;
     }
     runtime->max_voices = config->max_voices;
     if (runtime->max_voices == 0) runtime->max_voices = 32;
-    if (runtime->max_voices > MELOS_MAX_VOICES) runtime->max_voices = MELOS_MAX_VOICES;
+    if (runtime->max_voices > MEL_MAX_VOICES) runtime->max_voices = MEL_MAX_VOICES;
     runtime->max_music_voices = config->max_music_voices;
     if (runtime->max_music_voices == 0) {
         runtime->max_music_voices = runtime->max_voices / 2u;
@@ -197,37 +220,39 @@ melos_runtime *melos_runtime_create(const melos_runtime_config *config,
     runtime->sample_rate = sample_rate;
     runtime->seed = config->seed ? config->seed : 1u;
     runtime->master_gain = isfinite(config->master_gain)
-        ? melos_clampf(config->master_gain, 0.0f, 8.0f) : 1.0f;
+        ? mel_clampf(config->master_gain, 0.0f, 8.0f) : 1.0f;
     runtime->control_smoothing_s = isfinite(config->control_smoothing_s) &&
         config->control_smoothing_s > 0.0f ? config->control_smoothing_s : 0.03f;
+    runtime->step_callback = config->step_callback;
+    runtime->step_user = config->step_user;
     runtime->delay_cap = sample_rate;
     runtime->delay_l = (float *)calloc(runtime->delay_cap, sizeof(float));
     runtime->delay_r = (float *)calloc(runtime->delay_cap, sizeof(float));
-    runtime->chorus_cap = MELOS_CHORUS_MAX_SAMPLES;
+    runtime->chorus_cap = MEL_CHORUS_MAX_SAMPLES;
     runtime->chorus_l = (float *)calloc(runtime->chorus_cap, sizeof(float));
     runtime->chorus_r = (float *)calloc(runtime->chorus_cap, sizeof(float));
     if (!runtime->delay_l || !runtime->delay_r ||
         !runtime->chorus_l || !runtime->chorus_r) {
-        melos_runtime_destroy(runtime);
-        if (err && err_cap) snprintf(err, err_cap, "melos: out of memory");
+        mel_runtime_destroy(runtime);
+        if (err && err_cap) snprintf(err, err_cap, "mel: out of memory");
         return NULL;
     }
-    melos_effects_config fx;
-    melos_effects_config_default(&fx);
+    mel_effects_config fx;
+    mel_effects_config_default(&fx);
     runtime->fx = fx;
     runtime->fx_configured = 0;
     runtime->duck_release_s = fx.duck_release_s;
-    for (uint32_t i = 0; i < MELOS_MAX_VOICES; ++i) {
+    for (uint32_t i = 0; i < MEL_MAX_VOICES; ++i) {
         runtime->voices[i].block_source = -1;
     }
-    for (uint32_t i = 0; i < MELOS_CONTROL_COUNT; ++i) {
+    for (uint32_t i = 0; i < MEL_CONTROL_COUNT; ++i) {
         float initial = 0.0f;
-        if (i == MELOS_CONTROL_INTENSITY) initial = 0.25f;
-        if (i == MELOS_CONTROL_MASTER_GAIN) initial = runtime->master_gain;
-        if (i == MELOS_CONTROL_MUSIC_GAIN) initial = 1.0f;
+        if (i == MEL_CONTROL_ENERGY) initial = 0.25f;
+        if (i == MEL_CONTROL_MASTER_GAIN) initial = runtime->master_gain;
+        if (i == MEL_CONTROL_MUSIC_GAIN) initial = 1.0f;
         runtime->controls[i] = initial;
         runtime->control_target[i] = initial;
-        atomic_init(&runtime->control_bits[i], melos_float_bits(initial));
+        atomic_init(&runtime->control_bits[i], mel_float_bits(initial));
     }
     atomic_init(&runtime->event_head, 0);
     atomic_init(&runtime->event_tail, 0);
@@ -237,8 +262,8 @@ melos_runtime *melos_runtime_create(const melos_runtime_config *config,
     atomic_init(&runtime->generation, 1);
     atomic_init(&runtime->reset_seed, runtime->seed);
     atomic_init(&runtime->epoch, 1);
-    atomic_init(&runtime->duck_request_depth, melos_float_bits(0.0f));
-    atomic_init(&runtime->duck_request_release, melos_float_bits(0.16f));
+    atomic_init(&runtime->duck_request_depth, mel_float_bits(0.0f));
+    atomic_init(&runtime->duck_request_release, mel_float_bits(0.16f));
     atomic_init(&runtime->duck_seq, 0);
     atomic_init(&runtime->dropped_events, 0);
     atomic_init(&runtime->rendered_frames, 0);
@@ -250,7 +275,7 @@ melos_runtime *melos_runtime_create(const melos_runtime_config *config,
     return runtime;
 }
 
-void melos_runtime_destroy(melos_runtime *runtime) {
+void mel_runtime_destroy(mel_runtime *runtime) {
     if (!runtime) return;
     free(runtime->delay_l);
     free(runtime->delay_r);
@@ -259,81 +284,91 @@ void melos_runtime_destroy(melos_runtime *runtime) {
     free(runtime);
 }
 
-uint32_t melos_runtime_sample_rate(const melos_runtime *runtime) {
+uint32_t mel_runtime_sample_rate(const mel_runtime *runtime) {
     return runtime ? runtime->sample_rate : 0;
 }
 
-uint32_t melos_runtime_max_voices(const melos_runtime *runtime) {
+uint32_t mel_runtime_max_voices(const mel_runtime *runtime) {
     return runtime ? runtime->max_voices : 0;
 }
 
-int melos_runtime_register_patch(melos_runtime *runtime,
-                                 const melos_patch *patch) {
-    if (!runtime || !patch) return MELOS_ERR_INVALID;
-    if (patch->id == 0) return MELOS_ERR_INVALID;
-    if (patch->kind < MELOS_PATCH_MODAL || patch->kind > MELOS_PATCH_SAMPLE)
-        return MELOS_ERR_INVALID;
-    melos_patch clean = *patch;
+int mel_runtime_register_patch(mel_runtime *runtime,
+                                 const mel_patch *patch) {
+    if (!runtime || !patch) return MEL_ERR_INVALID;
+    if (patch->id == 0) return MEL_ERR_INVALID;
+    if (patch->kind < MEL_PATCH_MODAL || patch->kind > MEL_PATCH_CUSTOM)
+        return MEL_ERR_INVALID;
+    if (patch->kind == MEL_PATCH_CUSTOM && !patch->generator)
+        return MEL_ERR_INVALID;
+    mel_patch clean = *patch;
     if (!isfinite(clean.base_freq) || clean.base_freq <= 0.0f) clean.base_freq = 440.0f;
     if (!isfinite(clean.duration_s) || clean.duration_s <= 0.0f) clean.duration_s = 0.5f;
     if (clean.duration_s > 30.0f) clean.duration_s = 30.0f;
     if (!isfinite(clean.gain)) clean.gain = 0.5f;
-    clean.gain = melos_clampf(clean.gain, 0.0f, 4.0f);
-    clean.brightness = melos_clampf(isfinite(clean.brightness) ? clean.brightness : 0.5f, 0.0f, 1.0f);
+    clean.gain = mel_clampf(clean.gain, 0.0f, 4.0f);
+    clean.brightness = mel_clampf(isfinite(clean.brightness) ? clean.brightness : 0.5f, 0.0f, 1.0f);
     if (!isfinite(clean.decay) || clean.decay <= 0.0f) clean.decay = 1.0f;
-    clean.decay = melos_clampf(clean.decay, 0.01f, 200.0f);
+    clean.decay = mel_clampf(clean.decay, 0.01f, 200.0f);
     if (!isfinite(clean.ratio)) clean.ratio = 0.5f;
     if (!isfinite(clean.index) || clean.index < 0.0f) clean.index = 0.0f;
     if (!isfinite(clean.attack_s) || clean.attack_s < 0.0f) clean.attack_s = 0.001f;
     if (clean.attack_s > 2.0f) clean.attack_s = 2.0f;
     if (clean.partial_count == 0) clean.partial_count = 3;
-    if (clean.partial_count > MELOS_MAX_PARTIALS) clean.partial_count = MELOS_MAX_PARTIALS;
-    melos_patch *slot = find_patch(runtime, clean.id);
+    if (clean.partial_count > MEL_MAX_PARTIALS) clean.partial_count = MEL_MAX_PARTIALS;
+    if (clean.kind != MEL_PATCH_CUSTOM) {
+        clean.generator = NULL;
+        clean.generator_user = NULL;
+    }
+    for (uint32_t i = 0; i < MEL_GENERATOR_STATE_SIZE; ++i) {
+        if (!isfinite(clean.generator_state[i])) clean.generator_state[i] = 0.0f;
+    }
+    mel_patch *slot = find_patch(runtime, clean.id);
     if (!slot) {
-        if (runtime->patch_count >= MELOS_PATCH_SLOTS) return MELOS_ERR_FULL;
+        if (runtime->patch_count >= MEL_PATCH_SLOTS) return MEL_ERR_FULL;
         slot = &runtime->patches[runtime->patch_count++];
     }
     *slot = clean;
-    return MELOS_OK;
+    return MEL_OK;
 }
 
-int melos_runtime_register_sample(melos_runtime *runtime,
-                                  const melos_sample *sample) {
+int mel_runtime_register_sample(mel_runtime *runtime,
+                                  const mel_sample *sample) {
     if (!runtime || !sample || !sample->samples || sample->id == 0 ||
         sample->frames == 0 || (sample->channels != 1 && sample->channels != 2) ||
-        sample->sample_rate < MELOS_SAMPLE_RATE_MIN ||
-        sample->sample_rate > MELOS_SAMPLE_RATE_MAX) {
-        return MELOS_ERR_INVALID;
+        sample->sample_rate < MEL_SAMPLE_RATE_MIN ||
+        sample->sample_rate > MEL_SAMPLE_RATE_MAX) {
+        return MEL_ERR_INVALID;
     }
-    melos_sample clean = *sample;
+    mel_sample clean = *sample;
     if (clean.loop_end == 0 || clean.loop_end > clean.frames)
         clean.loop_end = clean.frames;
     if (clean.loop_start >= clean.loop_end) clean.loop_start = 0;
     for (uint32_t i = 0; i < runtime->sample_count; ++i) {
         if (runtime->samples[i].id == clean.id) {
             runtime->samples[i] = clean;
-            return MELOS_OK;
+            return MEL_OK;
         }
     }
-    if (runtime->sample_count >= MELOS_SAMPLE_SLOTS) return MELOS_ERR_FULL;
+    if (runtime->sample_count >= MEL_SAMPLE_SLOTS) return MEL_ERR_FULL;
     runtime->samples[runtime->sample_count++] = clean;
-    return MELOS_OK;
+    return MEL_OK;
 }
 
-int melos_runtime_configure_score(melos_runtime *runtime, float bpm,
+int mel_runtime_configure_score(mel_runtime *runtime, float bpm,
                                   uint32_t beats_per_bar,
                                   uint32_t steps_per_beat,
-                                  const melos_layer_config *layers,
+                                  const mel_layer_config *layers,
                                   uint32_t layer_count) {
-    if (!runtime || !layers || layer_count == 0 ||
-        layer_count > MELOS_LAYER_SLOTS || !isfinite(bpm) ||
+    if (!runtime || (layer_count > 0 && !layers) ||
+        layer_count > MEL_LAYER_SLOTS || !isfinite(bpm) ||
         bpm < 20.0f || bpm > 400.0f || beats_per_bar == 0 ||
         beats_per_bar > 16 || steps_per_beat == 0 || steps_per_beat > 16) {
-        return MELOS_ERR_INVALID;
+        return MEL_ERR_INVALID;
     }
     for (uint32_t i = 0; i < layer_count; ++i) {
-        if (!find_patch_const(runtime, layers[i].patch_id)) return MELOS_ERR_INVALID;
-        if (layers[i].role > MELOS_LAYER_PERC) return MELOS_ERR_INVALID;
+        if (!find_patch_const(runtime, layers[i].patch_id)) return MEL_ERR_INVALID;
+        if (layers[i].role > MEL_LAYER_PERC) return MEL_ERR_INVALID;
+        if (layers[i].steps > MEL_MAX_STEPS) return MEL_ERR_INVALID;
     }
     runtime->bpm = bpm;
     runtime->beats_per_bar = beats_per_bar;
@@ -343,75 +378,81 @@ int melos_runtime_configure_score(melos_runtime *runtime, float bpm,
     if (runtime->step_frames < 16.0) runtime->step_frames = 16.0;
     runtime->layer_count = layer_count;
     for (uint32_t i = 0; i < layer_count; ++i) {
-        const melos_layer_config *src = &layers[i];
-        melos_layer_slot *dst = &runtime->layers[i];
+        const mel_layer_config *src = &layers[i];
+        mel_layer_slot *dst = &runtime->layers[i];
         dst->patch_id = src->patch_id;
         dst->role = src->role;
-        dst->step_mask = src->step_mask & 0xffffu;
+        dst->step_mask = src->step_mask;
         dst->steps = src->steps ? src->steps : 16u;
-        if (dst->steps > 16u) dst->steps = 16u;
-        dst->gain = isfinite(src->gain) ? melos_clampf(src->gain, 0.0f, 4.0f) : 0.5f;
+        if (dst->steps > MEL_MAX_STEPS) dst->steps = MEL_MAX_STEPS;
+        dst->gain = isfinite(src->gain) ? mel_clampf(src->gain, 0.0f, 4.0f) : 0.5f;
         dst->base_freq = isfinite(src->base_freq) && src->base_freq > 0.0f
             ? src->base_freq : 110.0f;
-        dst->min_intensity = melos_clampf(isfinite(src->min_intensity)
-            ? src->min_intensity : 0.0f, 0.0f, 1.0f);
+        dst->min_energy = mel_clampf(isfinite(src->min_energy)
+            ? src->min_energy : 0.0f, 0.0f, 1.0f);
+        dst->pattern_b_mask = src->pattern_b_mask;
+        dst->pattern_b_every_bars = src->pattern_b_every_bars;
     }
     runtime->score_frames = 0.0;
     runtime->next_step = 0;
     runtime->score_started = 0;
-    return MELOS_OK;
+    return MEL_OK;
 }
 
-int melos_runtime_configure_effects(melos_runtime *runtime,
-                                    const melos_effects_config *effects) {
-    if (!runtime || !effects) return MELOS_ERR_INVALID;
-    melos_effects_config clean = *effects;
+int mel_runtime_configure_effects(mel_runtime *runtime,
+                                    const mel_effects_config *effects) {
+    if (!runtime || !effects) return MEL_ERR_INVALID;
+    mel_effects_config clean = *effects;
     clean.delay_time_s = isfinite(clean.delay_time_s)
-        ? melos_clampf(clean.delay_time_s, 0.0f, 1.0f) : 0.0f;
+        ? mel_clampf(clean.delay_time_s, 0.0f, 1.0f) : 0.0f;
     clean.delay_feedback = isfinite(clean.delay_feedback)
-        ? melos_clampf(clean.delay_feedback, 0.0f, 0.95f) : 0.0f;
+        ? mel_clampf(clean.delay_feedback, 0.0f, 0.95f) : 0.0f;
     clean.delay_mix = isfinite(clean.delay_mix)
-        ? melos_clampf(clean.delay_mix, 0.0f, 1.0f) : 0.0f;
+        ? mel_clampf(clean.delay_mix, 0.0f, 1.0f) : 0.0f;
     clean.chorus_depth_s = isfinite(clean.chorus_depth_s)
-        ? melos_clampf(clean.chorus_depth_s, 0.0f, 0.02f) : 0.0f;
+        ? mel_clampf(clean.chorus_depth_s, 0.0f, 0.02f) : 0.0f;
     clean.chorus_mix = isfinite(clean.chorus_mix)
-        ? melos_clampf(clean.chorus_mix, 0.0f, 1.0f) : 0.0f;
-    clean.drive = isfinite(clean.drive) ? melos_clampf(clean.drive, 1.0f, 8.0f) : 1.0f;
+        ? mel_clampf(clean.chorus_mix, 0.0f, 1.0f) : 0.0f;
+    clean.drive = isfinite(clean.drive) ? mel_clampf(clean.drive, 1.0f, 8.0f) : 1.0f;
     clean.duck_depth = isfinite(clean.duck_depth)
-        ? melos_clampf(clean.duck_depth, 0.0f, 1.0f) : 0.0f;
+        ? mel_clampf(clean.duck_depth, 0.0f, 1.0f) : 0.0f;
     clean.duck_release_s = isfinite(clean.duck_release_s)
-        ? melos_clampf(clean.duck_release_s, 0.005f, 5.0f) : 0.16f;
+        ? mel_clampf(clean.duck_release_s, 0.005f, 5.0f) : 0.16f;
     clean.music_gain = isfinite(clean.music_gain)
-        ? melos_clampf(clean.music_gain, 0.0f, 2.0f) : 0.75f;
+        ? mel_clampf(clean.music_gain, 0.0f, 2.0f) : 0.75f;
     clean.sfx_gain = isfinite(clean.sfx_gain)
-        ? melos_clampf(clean.sfx_gain, 0.0f, 2.0f) : 0.85f;
+        ? mel_clampf(clean.sfx_gain, 0.0f, 2.0f) : 0.85f;
+    clean.compressor_threshold = isfinite(clean.compressor_threshold)
+        ? mel_clampf(clean.compressor_threshold, 0.0f, 4.0f) : 0.6f;
+    clean.compressor_ratio = isfinite(clean.compressor_ratio)
+        ? mel_clampf(clean.compressor_ratio, 1.0f, 20.0f) : 4.0f;
     runtime->fx = clean;
     runtime->fx_configured = 1;
     runtime->duck_release_s = clean.duck_release_s;
     runtime->duck_amount = 0.0f;
     clear_fx_buffers(runtime);
-    return MELOS_OK;
+    return MEL_OK;
 }
 
-int melos_runtime_post_event(melos_runtime *runtime,
-                             const melos_event *event) {
-    if (!runtime || !event) return MELOS_ERR_INVALID;
-    if (event->type != MELOS_EVENT_PLAY && event->type != MELOS_EVENT_DUCK)
-        return MELOS_ERR_INVALID;
-    if (event->type == MELOS_EVENT_PLAY &&
+int mel_runtime_post_event(mel_runtime *runtime,
+                             const mel_event *event) {
+    if (!runtime || !event) return MEL_ERR_INVALID;
+    if (event->type != MEL_EVENT_PLAY && event->type != MEL_EVENT_DUCK)
+        return MEL_ERR_INVALID;
+    if (event->type == MEL_EVENT_PLAY &&
         !find_patch_const(runtime, event->patch_id)) {
-        return MELOS_ERR_INVALID;
+        return MEL_ERR_INVALID;
     }
-    melos_queued_event queued;
+    mel_queued_event queued;
     memset(&queued, 0, sizeof(queued));
     queued.event = *event;
     if (!isfinite(queued.event.velocity) || queued.event.velocity <= 0.0f)
         queued.event.velocity = 1.0f;
-    queued.event.velocity = melos_clampf(queued.event.velocity, 0.0f, 2.0f);
+    queued.event.velocity = mel_clampf(queued.event.velocity, 0.0f, 2.0f);
     if (!isfinite(queued.event.pitch) || queued.event.pitch <= 0.0f)
         queued.event.pitch = 1.0f;
-    queued.event.pitch = melos_clampf(queued.event.pitch, 0.03125f, 32.0f);
-    for (uint32_t i = 0; i < MELOS_MAX_EVENT_PARAMS; ++i) {
+    queued.event.pitch = mel_clampf(queued.event.pitch, 0.03125f, 32.0f);
+    for (uint32_t i = 0; i < MEL_MAX_EVENT_PARAMS; ++i) {
         if (!isfinite(queued.event.params[i])) queued.event.params[i] = 0.0f;
     }
     for (uint32_t i = 0; i < 3; ++i) {
@@ -424,22 +465,22 @@ int melos_runtime_post_event(melos_runtime *runtime,
                                          memory_order_relaxed);
     uint32_t head = atomic_load_explicit(&runtime->event_head,
                                          memory_order_acquire);
-    if (tail - head >= MELOS_EVENT_QUEUE_CAPACITY) {
+    if (tail - head >= MEL_EVENT_QUEUE_CAPACITY) {
         atomic_fetch_add_explicit(&runtime->dropped_events, 1,
                                   memory_order_relaxed);
-        return MELOS_ERR_FULL;
+        return MEL_ERR_FULL;
     }
-    runtime->queue[tail & MELOS_EVENT_MASK] = queued;
+    runtime->queue[tail & MEL_EVENT_MASK] = queued;
     atomic_store_explicit(&runtime->event_tail, tail + 1u, memory_order_release);
-    return MELOS_OK;
+    return MEL_OK;
 }
 
-int melos_runtime_play(melos_runtime *runtime, uint32_t patch_id,
+int mel_runtime_play(mel_runtime *runtime, uint32_t patch_id,
                        float velocity, float pitch, int32_t priority,
                        uint32_t flags, uint32_t seed, uint64_t timestamp_ns) {
-    melos_event event;
+    mel_event event;
     memset(&event, 0, sizeof(event));
-    event.type = MELOS_EVENT_PLAY;
+    event.type = MEL_EVENT_PLAY;
     event.patch_id = patch_id;
     event.seed = seed;
     event.flags = flags;
@@ -447,25 +488,25 @@ int melos_runtime_play(melos_runtime *runtime, uint32_t patch_id,
     event.velocity = velocity;
     event.pitch = pitch;
     event.priority = priority;
-    return melos_runtime_post_event(runtime, &event);
+    return mel_runtime_post_event(runtime, &event);
 }
 
-void melos_runtime_set_control(melos_runtime *runtime, uint32_t control,
+void mel_runtime_set_control(mel_runtime *runtime, uint32_t control,
                                float value) {
-    if (!runtime || control >= MELOS_CONTROL_COUNT) return;
+    if (!runtime || control >= MEL_CONTROL_COUNT) return;
     value = sanitize_control(control, value);
     atomic_store_explicit(&runtime->control_bits[control],
-                          melos_float_bits(value), memory_order_release);
+                          mel_float_bits(value), memory_order_release);
 }
 
-float melos_runtime_get_control(const melos_runtime *runtime,
+float mel_runtime_get_control(const mel_runtime *runtime,
                                 uint32_t control) {
-    if (!runtime || control >= MELOS_CONTROL_COUNT) return 0.0f;
-    return melos_bits_float(atomic_load_explicit(&runtime->control_bits[control],
+    if (!runtime || control >= MEL_CONTROL_COUNT) return 0.0f;
+    return mel_bits_float(atomic_load_explicit(&runtime->control_bits[control],
                                                   memory_order_acquire));
 }
 
-void melos_runtime_set_paused(melos_runtime *runtime, int paused) {
+void mel_runtime_set_paused(mel_runtime *runtime, int paused) {
     if (!runtime) return;
     const int next = paused ? 1 : 0;
     const int previous = atomic_exchange_explicit(&runtime->paused, next,
@@ -475,41 +516,41 @@ void melos_runtime_set_paused(melos_runtime *runtime, int paused) {
     }
 }
 
-int melos_runtime_is_paused(const melos_runtime *runtime) {
+int mel_runtime_is_paused(const mel_runtime *runtime) {
     return runtime ? atomic_load_explicit(&runtime->paused,
                                           memory_order_acquire) : 0;
 }
 
-void melos_runtime_reset(melos_runtime *runtime, uint32_t seed) {
+void mel_runtime_reset(mel_runtime *runtime, uint32_t seed) {
     if (!runtime) return;
     atomic_store_explicit(&runtime->reset_seed, seed ? seed : 1u,
                           memory_order_release);
     atomic_fetch_add_explicit(&runtime->generation, 1u, memory_order_release);
 }
 
-void melos_runtime_duck(melos_runtime *runtime, float depth, float seconds) {
+void mel_runtime_duck(mel_runtime *runtime, float depth, float seconds) {
     if (!runtime) return;
     if (!isfinite(depth)) depth = 0.0f;
     if (!isfinite(seconds)) seconds = 0.0f;
-    depth = melos_clampf(depth, 0.0f, 1.0f);
-    seconds = melos_clampf(seconds, 0.0f, 5.0f);
-    atomic_store_explicit(&runtime->duck_request_depth, melos_float_bits(depth),
+    depth = mel_clampf(depth, 0.0f, 1.0f);
+    seconds = mel_clampf(seconds, 0.0f, 5.0f);
+    atomic_store_explicit(&runtime->duck_request_depth, mel_float_bits(depth),
                           memory_order_relaxed);
-    atomic_store_explicit(&runtime->duck_request_release, melos_float_bits(seconds),
+    atomic_store_explicit(&runtime->duck_request_release, mel_float_bits(seconds),
                           memory_order_relaxed);
     atomic_fetch_add_explicit(&runtime->duck_seq, 1u, memory_order_release);
 }
 
 /* ---- render-thread helpers ------------------------------------------------- */
 
-static void adjust_pending_count(melos_runtime *runtime) {
+static void adjust_pending_count(mel_runtime *runtime) {
     atomic_store_explicit(&runtime->pending_event_count, runtime->pending_count,
                           memory_order_relaxed);
 }
 
-static void pending_insert(melos_runtime *runtime, const melos_event *event,
+static void pending_insert(mel_runtime *runtime, const mel_event *event,
                            uint64_t target_frame) {
-    if (runtime->pending_count >= MELOS_PENDING_EVENTS) {
+    if (runtime->pending_count >= MEL_PENDING_EVENTS) {
         atomic_fetch_add_explicit(&runtime->dropped_future_events, 1,
                                   memory_order_relaxed);
         return;
@@ -525,7 +566,7 @@ static void pending_insert(melos_runtime *runtime, const melos_event *event,
     adjust_pending_count(runtime);
 }
 
-static void pending_pop(melos_runtime *runtime) {
+static void pending_pop(mel_runtime *runtime) {
     if (runtime->pending_count == 0) return;
     for (uint32_t i = 1; i < runtime->pending_count; ++i) {
         runtime->pending[i - 1] = runtime->pending[i];
@@ -534,7 +575,7 @@ static void pending_pop(melos_runtime *runtime) {
     adjust_pending_count(runtime);
 }
 
-static int assign_spatial_slot(melos_split_ctx *ctx, melos_voice *voice,
+static int assign_spatial_slot(mel_split_ctx *ctx, mel_voice *voice,
                                uint32_t voice_index) {
     if (!ctx || !ctx->enabled || !ctx->dry_mono || !ctx->info ||
         ctx->next_slot >= ctx->max_sources || ctx->frames == 0) {
@@ -544,7 +585,7 @@ static int assign_spatial_slot(melos_split_ctx *ctx, melos_voice *voice,
     const uint32_t slot = ctx->next_slot++;
     float *dst = ctx->dry_mono + (size_t)slot * (size_t)ctx->frames;
     memset(dst, 0, (size_t)ctx->frames * sizeof(float));
-    melos_source_block *info = &ctx->info[slot];
+    mel_source_block *info = &ctx->info[slot];
     memset(info, 0, sizeof(*info));
     info->voice_index = voice_index;
     info->patch_id = voice->patch_id;
@@ -557,11 +598,11 @@ static int assign_spatial_slot(melos_split_ctx *ctx, melos_voice *voice,
     return 1;
 }
 
-static int start_voice(melos_runtime *runtime, const melos_patch *patch,
-                       const melos_event *event, int force_music,
-                       melos_split_ctx *ctx) {
-    const melos_sample *sample = NULL;
-    if (patch->kind == MELOS_PATCH_SAMPLE) {
+static int start_voice(mel_runtime *runtime, const mel_patch *patch,
+                       const mel_event *event, int force_music,
+                       mel_split_ctx *ctx) {
+    const mel_sample *sample = NULL;
+    if (patch->kind == MEL_PATCH_SAMPLE) {
         sample = find_sample(runtime, patch->sample_id);
         if (!sample) {
             atomic_fetch_add_explicit(&runtime->dropped_voices, 1,
@@ -569,15 +610,15 @@ static int start_voice(melos_runtime *runtime, const melos_patch *patch,
             return 0;
         }
     }
-    const int music = force_music || (event->flags & MELOS_EVENT_FLAG_MUSIC) ||
-                      (patch->flags & MELOS_PATCH_FLAG_MUSIC);
+    const int music = force_music || (event->flags & MEL_EVENT_FLAG_MUSIC) ||
+                      (patch->flags & MEL_PATCH_FLAG_MUSIC);
     if (music && count_active_music(runtime) >= runtime->max_music_voices) {
         atomic_fetch_add_explicit(&runtime->dropped_voices, 1,
                                   memory_order_relaxed);
         return 0;
     }
     int32_t priority = event->priority;
-    if (event->flags & MELOS_EVENT_FLAG_URGENT) {
+    if (event->flags & MEL_EVENT_FLAG_HIGH_PRIORITY) {
         if (priority <= 0x7fffffff - 10000) priority += 10000;
     }
 
@@ -606,11 +647,11 @@ static int start_voice(melos_runtime *runtime, const melos_patch *patch,
         slot = victim;
     }
 
-    melos_voice *voice = &runtime->voices[slot];
+    mel_voice *voice = &runtime->voices[slot];
     memset(voice, 0, sizeof(*voice));
     voice->active = 1;
     voice->music = music;
-    voice->spatial = (event->flags & MELOS_EVENT_FLAG_SPATIAL) != 0;
+    voice->spatial = (event->flags & MEL_EVENT_FLAG_SPATIAL) != 0;
     voice->patch_id = patch->id;
     voice->kind = patch->kind;
     voice->flags = event->flags;
@@ -619,7 +660,7 @@ static int start_voice(melos_runtime *runtime, const melos_patch *patch,
     voice->serial = ++runtime->next_serial;
     voice->priority = priority;
     voice->seed = event->seed ? event->seed
-        : melos_hash_u32(runtime->seed ^ (voice->serial * 2654435761u));
+        : mel_hash_u32(runtime->seed ^ (voice->serial * 2654435761u));
     voice->rng = voice->seed ? voice->seed : 1u;
     voice->duration_s = patch->duration_s;
     voice->attack_s = patch->attack_s;
@@ -628,20 +669,25 @@ static int start_voice(melos_runtime *runtime, const melos_patch *patch,
     voice->brightness = patch->brightness;
     voice->decay = patch->decay;
     voice->ratio = patch->ratio;
-    voice->index = patch->kind == MELOS_PATCH_MODAL
+    voice->index = patch->kind == MEL_PATCH_MODAL
         ? (float)patch->partial_count : patch->index;
     voice->base_freq = patch->base_freq;
     voice->pitch = event->pitch;
     voice->block_source = -1;
+    voice->generator = patch->generator;
+    voice->generator_user = patch->generator_user;
+    for (uint32_t i = 0; i < MEL_GENERATOR_STATE_SIZE; ++i) {
+        voice->generator_state[i] = patch->generator_state[i];
+    }
     for (uint32_t i = 0; i < 3; ++i) voice->position[i] = event->position[i];
-    const float brightness_delta = melos_clampf(event->params[0], -1.0f, 1.0f);
-    voice->brightness = melos_clampf(voice->brightness + brightness_delta * 0.5f,
+    const float brightness_delta = mel_clampf(event->params[0], -1.0f, 1.0f);
+    voice->brightness = mel_clampf(voice->brightness + brightness_delta * 0.5f,
                                      0.0f, 1.0f);
     if (event->params[1] > 0.0f) {
-        voice->decay *= melos_clampf(event->params[1], 0.05f, 8.0f);
+        voice->decay *= mel_clampf(event->params[1], 0.05f, 8.0f);
     }
     if (event->params[2] > 0.0f) {
-        voice->gain *= melos_clampf(event->params[2], 0.0f, 8.0f);
+        voice->gain *= mel_clampf(event->params[2], 0.0f, 8.0f);
     }
     if (voice->spatial && ctx && ctx->enabled) {
         if (!assign_spatial_slot(ctx, voice, (uint32_t)slot)) {
@@ -654,18 +700,18 @@ static int start_voice(melos_runtime *runtime, const melos_patch *patch,
     return 1;
 }
 
-static void apply_duck(melos_runtime *runtime, float depth, float release) {
+static void apply_duck(mel_runtime *runtime, float depth, float release) {
     if (!isfinite(depth)) depth = 0.0f;
-    depth = melos_clampf(depth, 0.0f, 1.0f);
+    depth = mel_clampf(depth, 0.0f, 1.0f);
     if (release <= 0.0f || !isfinite(release)) release = runtime->fx.duck_release_s;
-    release = melos_clampf(release, 0.005f, 5.0f);
+    release = mel_clampf(release, 0.005f, 5.0f);
     if (depth > runtime->duck_amount) runtime->duck_amount = depth;
     runtime->duck_release_s = release;
 }
 
-static void apply_event(melos_runtime *runtime, const melos_event *event,
-                        melos_split_ctx *ctx) {
-    if (event->type == MELOS_EVENT_DUCK) {
+static void apply_event(mel_runtime *runtime, const mel_event *event,
+                        mel_split_ctx *ctx) {
+    if (event->type == MEL_EVENT_DUCK) {
         const float depth = event->params[0] > 0.0f
             ? event->params[0] : runtime->fx.duck_depth;
         const float release = event->params[1] > 0.0f
@@ -673,87 +719,103 @@ static void apply_event(melos_runtime *runtime, const melos_event *event,
         apply_duck(runtime, depth, release);
         return;
     }
-    if (event->type != MELOS_EVENT_PLAY) return;
-    melos_patch *patch = find_patch(runtime, event->patch_id);
+    if (event->type != MEL_EVENT_PLAY) return;
+    mel_patch *patch = find_patch(runtime, event->patch_id);
     if (!patch) return;
-    if (event->flags & MELOS_EVENT_FLAG_DUCK_MUSIC) {
+    if (event->flags & MEL_EVENT_FLAG_DUCK_MUSIC) {
         apply_duck(runtime, runtime->fx.duck_depth, runtime->fx.duck_release_s);
     }
     start_voice(runtime, patch, event, 0, ctx);
 }
 
-static void score_trigger_step(melos_runtime *runtime, melos_split_ctx *ctx) {
+static void score_trigger_step(mel_runtime *runtime, mel_split_ctx *ctx) {
     static const int arp_notes[16] = {
         0, 7, 12, 7, 3, 10, 15, 10, 0, 12, 7, 15, 5, 12, 19, 7
     };
     const uint32_t step = runtime->next_step;
-    const float intensity = melos_clampf(runtime->controls[MELOS_CONTROL_INTENSITY], 0.0f, 1.0f);
-    const float hook = melos_clampf(runtime->controls[MELOS_CONTROL_HOOK_TENSION], 0.0f, 1.0f);
-    const float combat = melos_clampf(runtime->controls[MELOS_CONTROL_COMBAT], 0.0f, 1.0f);
-    const float speed = melos_clampf(runtime->controls[MELOS_CONTROL_SPEED], 0.0f, 1.0f);
+    const float energy = mel_clampf(runtime->controls[MEL_CONTROL_ENERGY], 0.0f, 1.0f);
+    const float mod_1 = mel_clampf(runtime->controls[MEL_CONTROL_MOD_1], 0.0f, 1.0f);
+    const float mod_2 = mel_clampf(runtime->controls[MEL_CONTROL_MOD_2], 0.0f, 1.0f);
+    const float mod_3 = mel_clampf(runtime->controls[MEL_CONTROL_MOD_3], 0.0f, 1.0f);
+    const uint64_t steps_per_bar = (uint64_t)runtime->beats_per_bar *
+                                   (uint64_t)runtime->steps_per_beat;
+    const uint64_t bar = steps_per_bar ? (uint64_t)step / steps_per_bar : 0u;
+    const uint32_t step_in_bar = steps_per_bar
+        ? (uint32_t)((uint64_t)step % steps_per_bar) : 0u;
     for (uint32_t li = 0; li < runtime->layer_count; ++li) {
-        const melos_layer_slot *layer = &runtime->layers[li];
-        if (intensity + 0.0001f < layer->min_intensity) continue;
+        const mel_layer_slot *layer = &runtime->layers[li];
+        if (energy + 0.0001f < layer->min_energy) continue;
         const uint32_t steps = layer->steps ? layer->steps : 16u;
         const uint32_t pattern_index = step % steps;
-        if ((layer->step_mask & (1u << pattern_index)) == 0) continue;
-        melos_patch *patch = find_patch(runtime, layer->patch_id);
+        uint32_t mask = layer->step_mask;
+        if (layer->pattern_b_mask != 0u && layer->pattern_b_every_bars != 0u) {
+            if (((bar / (uint64_t)layer->pattern_b_every_bars) & 1u) != 0u) {
+                mask = layer->pattern_b_mask;
+            }
+        }
+        if (pattern_index >= 32u ||
+            ((mask >> pattern_index) & 1u) == 0u) continue;
+        mel_patch *patch = find_patch(runtime, layer->patch_id);
         if (!patch) continue;
         float freq_ratio = layer->base_freq / (patch->base_freq > 1.0f ? patch->base_freq : 1.0f);
         if (!isfinite(freq_ratio) || freq_ratio <= 0.0f) freq_ratio = 1.0f;
         float pitch = freq_ratio;
         float velocity = layer->gain;
         switch (layer->role) {
-            case MELOS_LAYER_SUB:
-                velocity *= 0.55f + 0.35f * intensity;
+            case MEL_LAYER_BASS:
+                velocity *= 0.55f + 0.35f * energy;
                 pitch *= 1.0f;
                 break;
-            case MELOS_LAYER_ARP: {
+            case MEL_LAYER_ARP: {
                 const int semitone = arp_notes[(step + li) & 15u];
-                const int octave_shift = (speed > 0.65f && (step & 2u)) ? 12 : 0;
+                const int octave_shift = (mod_3 > 0.65f && (step & 2u)) ? 12 : 0;
                 pitch *= powf(2.0f, (float)(semitone + octave_shift) / 12.0f);
-                velocity *= (0.35f + 0.55f * intensity) * (0.75f + 0.25f * speed);
+                velocity *= (0.35f + 0.55f * energy) * (0.75f + 0.25f * mod_3);
                 break;
             }
-            case MELOS_LAYER_PAD:
-                velocity *= (0.35f + 0.40f * intensity) * (0.80f + 0.20f * combat);
-                pitch *= 1.0f + 0.0f * hook;
+            case MEL_LAYER_PAD:
+                velocity *= (0.35f + 0.40f * energy) * (0.80f + 0.20f * mod_2);
+                pitch *= 1.0f;
                 break;
-            case MELOS_LAYER_PERC:
+            case MEL_LAYER_PERC:
             default:
-                velocity *= (0.50f + 0.50f * intensity) * (0.60f + 0.40f * combat);
+                velocity *= (0.50f + 0.50f * energy) * (0.60f + 0.40f * mod_2);
                 pitch *= 1.0f;
                 break;
         }
-        melos_event ev;
+        mel_event ev;
         memset(&ev, 0, sizeof(ev));
-        ev.type = MELOS_EVENT_PLAY;
+        ev.type = MEL_EVENT_PLAY;
         ev.patch_id = layer->patch_id;
-        ev.seed = melos_hash_u32(runtime->seed ^ (step * 2246822519u) ^
-                                 (li * 3266489917u) ^ layer->patch_id);
-        ev.flags = MELOS_EVENT_FLAG_MUSIC;
-        ev.velocity = melos_clampf(velocity, 0.05f, 2.0f);
-        ev.pitch = melos_clampf(pitch, 0.25f, 8.0f);
-        ev.params[0] = (intensity - 0.55f) * 0.6f + combat * 0.10f + hook * 0.10f;
+        ev.seed = mel_hash_u32(runtime->seed ^ (step * 2246822519u) ^
+                               (li * 3266489917u) ^ layer->patch_id);
+        ev.flags = MEL_EVENT_FLAG_MUSIC;
+        ev.velocity = mel_clampf(velocity, 0.05f, 2.0f);
+        ev.pitch = mel_clampf(pitch, 0.25f, 8.0f);
+        ev.params[0] = (energy - 0.55f) * 0.6f + mod_2 * 0.10f + mod_1 * 0.10f;
         ev.params[1] = 1.0f;
         ev.params[2] = 1.0f;
-        ev.priority = MELOS_PRIORITY_MUSIC;
+        ev.priority = MEL_PRIORITY_MUSIC;
         start_voice(runtime, patch, &ev, 1, ctx);
+    }
+    if (runtime->step_callback) {
+        runtime->step_callback(runtime->step_user, (uint64_t)step, (uint32_t)bar,
+                               step_in_bar);
     }
     runtime->next_step++;
     atomic_fetch_add_explicit(&runtime->score_step, 1, memory_order_relaxed);
 }
 
-static void drain_queue(melos_runtime *runtime, uint64_t frame_index,
+static void drain_queue(mel_runtime *runtime, uint64_t frame_index,
                         uint64_t anchor_ns, uint32_t frames, int paused) {
     uint32_t drained = 0;
-    while (drained < MELOS_DRAIN_BUDGET) {
+    while (drained < MEL_DRAIN_BUDGET) {
         const uint32_t tail = atomic_load_explicit(&runtime->event_tail,
                                                    memory_order_acquire);
         const uint32_t head = atomic_load_explicit(&runtime->event_head,
                                                    memory_order_relaxed);
         if (head == tail) break;
-        const melos_queued_event queued = runtime->queue[head & MELOS_EVENT_MASK];
+        const mel_queued_event queued = runtime->queue[head & MEL_EVENT_MASK];
         atomic_store_explicit(&runtime->event_head, head + 1u,
                               memory_order_release);
         drained++;
@@ -788,10 +850,10 @@ static float chorus_read(const float *buffer, uint32_t cap, float pos,
     return buffer[i0] + (buffer[i1] - buffer[i0]) * frac;
 }
 
-static void process_music_fx(melos_runtime *runtime, float in_l, float in_r,
+static void process_music_fx(mel_runtime *runtime, float in_l, float in_r,
                              float *out_l, float *out_r, float dt) {
-    float l = melos_sanitize(in_l);
-    float r = melos_sanitize(in_r);
+    float l = mel_sanitize(in_l);
+    float r = mel_sanitize(in_r);
 
     if (runtime->fx.chorus_depth_s > 0.0f && runtime->fx.chorus_mix > 0.0f) {
         const uint32_t cap = runtime->chorus_cap;
@@ -828,9 +890,9 @@ static void process_music_fx(melos_runtime *runtime, float in_l, float in_r,
             const float dl = runtime->delay_l[read_pos];
             const float dr = runtime->delay_r[read_pos];
             runtime->delay_l[runtime->delay_pos] =
-                melos_sanitize(l + dl * runtime->fx.delay_feedback);
+                mel_sanitize(l + dl * runtime->fx.delay_feedback);
             runtime->delay_r[runtime->delay_pos] =
-                melos_sanitize(r + dr * runtime->fx.delay_feedback);
+                mel_sanitize(r + dr * runtime->fx.delay_feedback);
             runtime->delay_pos = (runtime->delay_pos + 1u) % cap;
             l += dl * runtime->fx.delay_mix;
             r += dr * runtime->fx.delay_mix;
@@ -840,20 +902,20 @@ static void process_music_fx(melos_runtime *runtime, float in_l, float in_r,
     *out_r = r;
 }
 
-static int render_impl(melos_runtime *runtime, float *stereo_out,
+static int render_impl(mel_runtime *runtime, float *stereo_out,
                        float *dry_mono, uint32_t max_sources,
-                       melos_source_block *source_info, uint32_t frames,
+                       mel_source_block *source_info, uint32_t frames,
                        uint64_t frame_index, uint64_t anchor_ns,
                        float master_gain, int split) {
-    if (!runtime) return MELOS_ERR_INVALID;
-    if (frames > 0 && !stereo_out) return MELOS_ERR_INVALID;
+    if (!runtime) return MEL_ERR_INVALID;
+    if (frames > 0 && !stereo_out) return MEL_ERR_INVALID;
     if (split && frames > 0 && max_sources > 0 &&
         (!dry_mono || !source_info)) {
-        return MELOS_ERR_INVALID;
+        return MEL_ERR_INVALID;
     }
-    if (max_sources > MELOS_MAX_VOICES) max_sources = MELOS_MAX_VOICES;
+    if (max_sources > MEL_MAX_VOICES) max_sources = MEL_MAX_VOICES;
     float master_arg = isfinite(master_gain) ? master_gain : 1.0f;
-    master_arg = melos_clampf(master_arg, 0.0f, 8.0f);
+    master_arg = mel_clampf(master_arg, 0.0f, 8.0f);
 
     /* Lifecycle transitions from producer-side control functions. */
     const uint32_t gen = atomic_load_explicit(&runtime->generation,
@@ -874,8 +936,8 @@ static int render_impl(melos_runtime *runtime, float *stereo_out,
         adjust_pending_count(runtime);
     }
 
-    for (uint32_t c = 0; c < MELOS_CONTROL_COUNT; ++c) {
-        runtime->control_target[c] = melos_bits_float(
+    for (uint32_t c = 0; c < MEL_CONTROL_COUNT; ++c) {
+        runtime->control_target[c] = mel_bits_float(
             atomic_load_explicit(&runtime->control_bits[c],
                                  memory_order_acquire));
     }
@@ -883,16 +945,16 @@ static int render_impl(melos_runtime *runtime, float *stereo_out,
                                                     memory_order_acquire);
     if (duck_seq != runtime->duck_seq_local) {
         runtime->duck_seq_local = duck_seq;
-        const float depth = melos_bits_float(atomic_load_explicit(
+        const float depth = mel_bits_float(atomic_load_explicit(
             &runtime->duck_request_depth, memory_order_relaxed));
-        const float release = melos_bits_float(atomic_load_explicit(
+        const float release = mel_bits_float(atomic_load_explicit(
             &runtime->duck_request_release, memory_order_relaxed));
         apply_duck(runtime, depth, release);
     }
     const int paused = atomic_load_explicit(&runtime->paused,
                                             memory_order_acquire);
 
-    melos_split_ctx ctx;
+    mel_split_ctx ctx;
     ctx.enabled = split ? 1 : 0;
     ctx.dry_mono = dry_mono;
     ctx.max_sources = max_sources;
@@ -905,7 +967,7 @@ static int render_impl(melos_runtime *runtime, float *stereo_out,
             memset(source_info, 0, (size_t)max_sources * sizeof(*source_info));
         }
         for (uint32_t i = 0; i < runtime->max_voices; ++i) {
-            melos_voice *voice = &runtime->voices[i];
+            mel_voice *voice = &runtime->voices[i];
             voice->block_source = -1;
             if (voice->active && voice->spatial) {
                 if (!assign_spatial_slot(&ctx, voice, i)) {
@@ -925,7 +987,7 @@ static int render_impl(melos_runtime *runtime, float *stereo_out,
     if (frames == 0) {
         atomic_store_explicit(&runtime->active_voice_count,
                               count_active(runtime), memory_order_relaxed);
-        return MELOS_OK;
+        return MEL_OK;
     }
 
     const float dt = 1.0f / (float)runtime->sample_rate;
@@ -937,17 +999,17 @@ static int render_impl(melos_runtime *runtime, float *stereo_out,
 
         while (runtime->pending_count > 0 &&
                runtime->pending[0].target_frame <= abs_frame) {
-            const melos_event ev = runtime->pending[0].event;
+            const mel_event ev = runtime->pending[0].event;
             pending_pop(runtime);
             apply_event(runtime, &ev, &ctx);
         }
 
-        for (uint32_t c = 0; c < MELOS_CONTROL_COUNT; ++c) {
+        for (uint32_t c = 0; c < MEL_CONTROL_COUNT; ++c) {
             runtime->controls[c] +=
                 (runtime->control_target[c] - runtime->controls[c]) * control_coeff;
         }
 
-        if (!paused && runtime->layer_count > 0) {
+        if (!paused && (runtime->layer_count > 0 || runtime->step_callback)) {
             if (!runtime->score_started) {
                 score_trigger_step(runtime, &ctx);
                 runtime->score_started = 1;
@@ -972,17 +1034,17 @@ static int render_impl(melos_runtime *runtime, float *stereo_out,
         float sfx_r = 0.0f;
 
         for (uint32_t vi = 0; vi < runtime->max_voices; ++vi) {
-            melos_voice *voice = &runtime->voices[vi];
+            mel_voice *voice = &runtime->voices[vi];
             if (!voice->active) continue;
             float vl = 0.0f;
             float vr = 0.0f;
-            melos_voice_sample(voice, voice->sample, runtime->sample_rate,
+            mel_voice_sample(voice, voice->sample, runtime->sample_rate,
                                dt, &vl, &vr);
             if (voice->spatial && ctx.enabled) {
                 if (voice->block_source >= 0) {
                     float *dst = ctx.dry_mono +
                         (size_t)voice->block_source * (size_t)frames;
-                    dst[i] = melos_sanitize((vl + vr) * 0.5f);
+                    dst[i] = mel_sanitize((vl + vr) * 0.5f);
                 }
             } else if (voice->music) {
                 music_l += vl;
@@ -1002,7 +1064,7 @@ static int render_impl(melos_runtime *runtime, float *stereo_out,
         process_music_fx(runtime, music_l, music_r,
                          &wet_music_l, &wet_music_r, dt);
         const float music_gain =
-            runtime->fx.music_gain * runtime->controls[MELOS_CONTROL_MUSIC_GAIN] *
+            runtime->fx.music_gain * runtime->controls[MEL_CONTROL_MUSIC_GAIN] *
             (1.0f - runtime->duck_amount * runtime->fx.duck_depth);
         wet_music_l *= music_gain;
         wet_music_r *= music_gain;
@@ -1021,15 +1083,19 @@ static int render_impl(melos_runtime *runtime, float *stereo_out,
         const float env = fmaxf(fabsf(out_l), fabsf(out_r));
         const float env_coeff = 1.0f - expf(-dt / 0.01f);
         runtime->comp_env += (env - runtime->comp_env) * env_coeff;
-        if (runtime->comp_env > 0.6f) {
-            const float compressed = 0.6f + (runtime->comp_env - 0.6f) * 0.25f;
+        if (runtime->fx.compressor_ratio > 1.0001f &&
+            runtime->fx.compressor_threshold > 0.0f &&
+            runtime->comp_env > runtime->fx.compressor_threshold) {
+            const float compressed = runtime->fx.compressor_threshold +
+                (runtime->comp_env - runtime->fx.compressor_threshold) /
+                runtime->fx.compressor_ratio;
             const float gain_red = compressed / runtime->comp_env;
             out_l *= gain_red;
             out_r *= gain_red;
         }
-        const float master = master_arg * runtime->controls[MELOS_CONTROL_MASTER_GAIN];
-        out_l = melos_clampf(melos_sanitize(out_l * master), -1.0f, 1.0f);
-        out_r = melos_clampf(melos_sanitize(out_r * master), -1.0f, 1.0f);
+        const float master = master_arg * runtime->controls[MEL_CONTROL_MASTER_GAIN];
+        out_l = mel_clampf(mel_sanitize(out_l * master), -1.0f, 1.0f);
+        out_r = mel_clampf(mel_sanitize(out_r * master), -1.0f, 1.0f);
         stereo_out[(size_t)i * 2u] = out_l;
         stereo_out[(size_t)i * 2u + 1u] = out_r;
     }
@@ -1038,28 +1104,28 @@ static int render_impl(melos_runtime *runtime, float *stereo_out,
                           memory_order_relaxed);
     atomic_fetch_add_explicit(&runtime->rendered_frames, frames,
                               memory_order_relaxed);
-    return ctx.enabled ? (int)ctx.next_slot : MELOS_OK;
+    return ctx.enabled ? (int)ctx.next_slot : MEL_OK;
 }
 
-int melos_runtime_render(melos_runtime *runtime, float *out, uint32_t frames,
+int mel_runtime_render(mel_runtime *runtime, float *out, uint32_t frames,
                          uint64_t frame_index, uint64_t anchor_ns,
                          float master_gain) {
     if (frames == 0 && out != NULL) out = NULL;
     return render_impl(runtime, out, NULL, 0, NULL, frames, frame_index,
-                       anchor_ns, master_gain, 0) < 0 ? MELOS_ERR_INVALID : MELOS_OK;
+                       anchor_ns, master_gain, 0) < 0 ? MEL_ERR_INVALID : MEL_OK;
 }
 
-int melos_runtime_render_buses(melos_runtime *runtime, float *stereo_2d,
+int mel_runtime_render_buses(mel_runtime *runtime, float *stereo_2d,
                                float *dry_mono, uint32_t max_sources,
-                               melos_source_block *source_info,
+                               mel_source_block *source_info,
                                uint32_t frames, uint64_t frame_index,
                                uint64_t anchor_ns, float master_gain) {
     return render_impl(runtime, stereo_2d, dry_mono, max_sources, source_info,
                        frames, frame_index, anchor_ns, master_gain, 1);
 }
 
-void melos_runtime_get_stats(const melos_runtime *runtime,
-                             melos_runtime_stats *stats) {
+void mel_runtime_get_stats(const mel_runtime *runtime,
+                             mel_runtime_stats *stats) {
     if (!stats) return;
     memset(stats, 0, sizeof(*stats));
     if (!runtime) return;
@@ -1079,10 +1145,10 @@ void melos_runtime_get_stats(const melos_runtime *runtime,
         &runtime->dropped_future_events, memory_order_relaxed);
 }
 
-float melos_runtime_current_voice_level(const melos_runtime *runtime,
+float mel_runtime_current_voice_level(const mel_runtime *runtime,
                                         uint32_t voice_index) {
-    if (!runtime || voice_index >= MELOS_MAX_VOICES) return 0.0f;
+    if (!runtime || voice_index >= MEL_MAX_VOICES) return 0.0f;
     if (!runtime->voices[voice_index].active) return 0.0f;
-    return melos_clampf(fabsf(melos_sanitize(runtime->voices[voice_index].last_l)),
+    return mel_clampf(fabsf(mel_sanitize(runtime->voices[voice_index].last_l)),
                         0.0f, 1.0e6f);
 }

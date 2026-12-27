@@ -30,6 +30,14 @@ fn buildRuntime(rate: u32) !*melos.Runtime {
     return rt;
 }
 
+test "binding version and limits" {
+    try std.testing.expectEqualStrings("0.2.0", melos.version_string);
+    const limits = melos.getLimits();
+    try std.testing.expectEqual(melos.max_voices, limits.max_voices);
+    try std.testing.expectEqual(melos.max_patches, limits.max_patches);
+    try std.testing.expect(limits.max_steps >= 32);
+}
+
 test "binding create, play, render, pause and reset" {
     const rt = try buildRuntime(8000);
     defer melos.destroy(rt);
@@ -50,8 +58,8 @@ test "binding create, play, render, pause and reset" {
     var empty: [0]f32 = .{};
     try std.testing.expectEqual(melos.ok, melos.render(rt, &empty, 512, 0, 1.0));
 
-    melos.setControl(rt, melos.control_intensity, 0.8);
-    try std.testing.expectApproxEqAbs(@as(f32, 0.8), melos.getControl(rt, melos.control_intensity), 0.001);
+    melos.setControl(rt, melos.control_energy, 0.8);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.8), melos.getControl(rt, melos.control_energy), 0.001);
     melos.setPaused(rt, true);
     try std.testing.expect(melos.isPaused(rt));
     melos.setPaused(rt, false);

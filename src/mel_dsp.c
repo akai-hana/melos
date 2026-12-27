@@ -3,7 +3,7 @@
  * Fixed-cost DSP kernels used by the Melos runtime. All functions are
  * allocation-free and deterministic for a given voice seed.
  */
-#include "melos_internal.h"
+#include "mel_internal.h"
 
 #include <math.h>
 
@@ -29,14 +29,14 @@ static float saw_sample(float phase, float dt) {
 }
 
 static float modal_ratio(uint32_t index, float stretch) {
-    static const float ratios[MELOS_MAX_PARTIALS] = {
+    static const float ratios[MEL_MAX_PARTIALS] = {
         1.0f, 1.593f, 2.135f, 3.317f
     };
-    const float base = ratios[index % MELOS_MAX_PARTIALS];
+    const float base = ratios[index % MEL_MAX_PARTIALS];
     return 1.0f + (base - 1.0f) * (0.65f + stretch * 0.7f);
 }
 
-static float voice_envelope(const melos_voice *voice) {
+static float voice_envelope(const mel_voice *voice) {
     if (voice->age_s < 0.0f || voice->age_s >= voice->duration_s) return 0.0f;
     const float attack = voice->attack_s > 0.000001f ? voice->attack_s : 0.000001f;
     float env = voice->age_s < attack ? voice->age_s / attack : 1.0f;
@@ -47,7 +47,7 @@ static float voice_envelope(const melos_voice *voice) {
     return env > 0.0f ? env : 0.0f;
 }
 
-void melos_voice_sample(melos_voice *voice, const melos_sample *sample,
+void mel_voice_sample(mel_voice *voice, const mel_sample *sample,
                         uint32_t sample_rate, float dt, float *out_l,
                         float *out_r) {
     float left = 0.0f;
@@ -66,7 +66,7 @@ void melos_voice_sample(melos_voice *voice, const melos_sample *sample,
     const float nyquist = rate * 0.45f;
     const float scale = env * voice->gain * voice->velocity;
 
-    if (voice->kind == MELOS_PATCH_SAMPLE) {
+    if (voice->kind == MEL_PATCH_SAMPLE) {
         if (sample && sample->samples && sample->frames > 0 &&
             (sample->channels == 1 || sample->channels == 2)) {
             if (voice->sample_pos < 0.0f) voice->sample_pos = 0.0f;
@@ -114,11 +114,11 @@ void melos_voice_sample(melos_voice *voice, const melos_sample *sample,
             left = value * scale;
             right = right_raw * scale;
         }
-    } else if (voice->kind == MELOS_PATCH_MODAL) {
+    } else if (voice->kind == MEL_PATCH_MODAL) {
         const uint32_t count = (uint32_t)voice->index;
-        const uint32_t partials = count > MELOS_MAX_PARTIALS
-            ? MELOS_MAX_PARTIALS : (count == 0 ? 1u : count);
-        const float brightness = melos_clampf(voice->brightness, 0.0f, 1.0f);
+        const uint32_t partials = count > MEL_MAX_PARTIALS
+            ? MEL_MAX_PARTIALS : (count == 0 ? 1u : count);
+        const float brightness = mel_clampf(voice->brightness, 0.0f, 1.0f);
         for (uint32_t i = 0; i < partials; ++i) {
             const float ratio = modal_ratio(i, voice->ratio);
             float freq = base * ratio * voice->pitch;
@@ -134,10 +134,10 @@ void melos_voice_sample(melos_voice *voice, const melos_sample *sample,
                     partial_gain * partial_decay;
         }
         right = left;
-    } else if (voice->kind == MELOS_PATCH_FREEZE) {
+    } else if (voice->kind == MEL_PATCH_IMPACT) {
         const float age = voice->age_s;
-        const float sweep = base * (1.0f - 0.25f * melos_clampf(age / voice->duration_s, 0.0f, 1.0f));
-        voice->phase[0] += melos_clampf(sweep * voice->pitch, 8.0f, nyquist) * dt;
+        const float sweep = base * (1.0f - 0.25f * mel_clampf(age / voice->duration_s, 0.0f, 1.0f));
+        voice->phase[0] += mel_clampf(sweep * voice->pitch, 8.0f, nyquist) * dt;
         if (voice->phase[0] >= 1.0f) voice->phase[0] -= 1.0f;
         const float thunk = sinf((float)(2.0 * M_PI) * voice->phase[0]) *
                             expf(-age * (12.0f + voice->decay));
@@ -145,32 +145,42 @@ void melos_voice_sample(melos_voice *voice, const melos_sample *sample,
                               expf(-age * 42.0f) * 0.34f;
         const float shimmer2 = sinf((float)(2.0 * M_PI * 2093.0 * age)) *
                                expf(-age * 58.0f) * 0.18f;
-        const float click = melos_rand(&voice->rng) * expf(-age * 95.0f) * 0.30f;
+        const float click = mel_rand(&voice->rng) * expf(-age * 95.0f) * 0.30f;
         left = thunk * 0.82f + shimmer + shimmer2 + click;
         right = left;
-    } else if (voice->kind == MELOS_PATCH_FM_BUZZ) {
-        const float u = melos_clampf(voice->age_s / voice->duration_s, 0.0f, 1.0f);
+    } else if (voice->kind == MEL_PATCH_FM) {
+        const float u = mel_clampf(voice->age_s / voice->duration_s, 0.0f, 1.0f);
         const float sweep = 1.0f - 0.55f * u;
         const float carrier_f = base * sweep * voice->pitch;
         const float mod_f = carrier_f * (1.0f + voice->ratio * 0.35f);
-        voice->phase[0] += melos_clampf(carrier_f, 8.0f, nyquist) * dt;
-        voice->phase[1] += melos_clampf(mod_f, 8.0f, nyquist) * dt;
+        voice->phase[0] += mel_clampf(carrier_f, 8.0f, nyquist) * dt;
+        voice->phase[1] += mel_clampf(mod_f, 8.0f, nyquist) * dt;
         if (voice->phase[0] >= 1.0f) voice->phase[0] -= 1.0f;
         if (voice->phase[1] >= 1.0f) voice->phase[1] -= 1.0f;
         const float mod = sinf((float)(2.0 * M_PI) * voice->phase[1]);
         const float carrier = sinf((float)(2.0 * M_PI) * voice->phase[0] +
                                    voice->index * mod);
-        const float grit = melos_rand(&voice->rng) * 0.08f;
+        const float grit = mel_rand(&voice->rng) * 0.08f;
         left = (carrier + grit) * 1.15f;
         right = left;
-    } else if (voice->kind == MELOS_PATCH_NOISE) {
-        const float n = melos_rand(&voice->rng);
-        const float cutoff = 0.04f + 0.55f * melos_clampf(voice->brightness, 0.0f, 1.0f);
+    } else if (voice->kind == MEL_PATCH_NOISE) {
+        const float n = mel_rand(&voice->rng);
+        const float cutoff = 0.04f + 0.55f * mel_clampf(voice->brightness, 0.0f, 1.0f);
         voice->filter_state += (n - voice->filter_state) * cutoff;
         left = voice->filter_state * 1.35f;
         right = left;
+    } else if (voice->kind == MEL_PATCH_CUSTOM) {
+        if (voice->generator) {
+            float gl = 0.0f;
+            float gr = 0.0f;
+            voice->generator(voice->generator_user, voice->generator_state,
+                             voice->age_s, dt, rate, voice->pitch,
+                             voice->velocity, &gl, &gr);
+            left = gl;
+            right = gr;
+        }
     } else {
-        const float freq = melos_clampf(base * voice->pitch, 8.0f, nyquist);
+        const float freq = mel_clampf(base * voice->pitch, 8.0f, nyquist);
         const float dt_phase = freq / rate;
         voice->phase[0] += dt_phase;
         if (voice->phase[0] >= 1.0f) voice->phase[0] -= 1.0f;
@@ -178,14 +188,14 @@ void melos_voice_sample(melos_voice *voice, const melos_sample *sample,
         if (voice->brightness > 0.5f) {
             osc = 0.55f * osc + 0.45f * saw_sample(voice->phase[0], dt_phase);
         }
-        const float cutoff = 0.015f + 0.35f * melos_clampf(voice->brightness, 0.0f, 1.0f);
+        const float cutoff = 0.015f + 0.35f * mel_clampf(voice->brightness, 0.0f, 1.0f);
         voice->filter_state += (osc - voice->filter_state) * cutoff;
         left = voice->filter_state;
         right = left;
     }
 
-    left = melos_sanitize(left * scale);
-    right = melos_sanitize(right * scale);
+    left = mel_sanitize(left * scale);
+    right = mel_sanitize(right * scale);
     voice->last_l = left;
     voice->last_r = right;
     if (out_l) *out_l = left;
