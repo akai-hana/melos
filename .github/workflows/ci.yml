@@ -87,6 +87,16 @@ jobs:
       - name: Test
         shell: bash
         run: ctest --test-dir build -C Release --output-on-failure
+      - name: Install macOS package tools
+        if: matrix.name == 'macOS Clang strict'
+        shell: bash
+        run: brew install pkg-config
+      - name: Installed-package smoke tests (macOS)
+        if: matrix.name == 'macOS Clang strict'
+        shell: bash
+        run: |
+          export MEL_CONSUMER_WORK="$RUNNER_TEMP/melos-consumer"
+          sh tests/test_install_consumer.sh
 
   windows-install-consumer:
     name: Windows install consumer (CMake, shared, MSVC)
@@ -183,10 +193,6 @@ jobs:
             os: ubuntu-latest
             echeia: true
             install: sudo apt-get update && sudo apt-get install -y mandoc pkg-config python3
-          - name: macOS CMake + pkg-config
-            os: macos-latest
-            echeia: false
-            install: brew install pkg-config
     steps:
       - uses: actions/checkout@v4
       - name: Echeia checkout (2.0.0)
