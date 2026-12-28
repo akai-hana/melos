@@ -34,8 +34,8 @@ extern "C" {
 
 #define MEL_VERSION_MAJOR 1
 #define MEL_VERSION_MINOR 0
-#define MEL_VERSION_PATCH 0
-#define MEL_VERSION_STRING "1.0.0"
+#define MEL_VERSION_PATCH 1
+#define MEL_VERSION_STRING "1.0.1"
 #define MEL_ABI_VERSION 3u
 
 /* Fixed compile-time capacities. Override with matching -D definitions when

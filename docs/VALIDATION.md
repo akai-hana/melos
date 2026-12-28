@@ -1,6 +1,6 @@
 # Validation and performance scope
 
-This page records what Melos 1.0.0 validates in-repository and how to validate
+This page records what Melos 1.0.1 validates in-repository and how to validate
 a host integration on target hardware. It is intentionally explicit about
 what has and has not been measured.
 
@@ -52,7 +52,7 @@ Release flags):
 
 - CPU: AMD Ryzen 9 6900HX (8 cores / 16 threads)
 - OS: Linux 7.3.9 x86-64
-- Melos: 1.0.0, ABI 3, default capacities (`MEL_MAX_VOICES=64`,
+- Melos: 1.0.1, ABI 3, default capacities (`MEL_MAX_VOICES=64`,
   `MEL_MAX_PARTIALS=4`, `MEL_DEFAULT_BLOCK_FRAMES=64`)
 - Scenario: 32 active modal voices x 4 partials, block 64, 2.0 s audio,
   three runs; representative values below.
@@ -78,7 +78,7 @@ physical DAC or device driver. Validating physical 8 kHz/low-rate devices and
 device-specific buffer/latency behavior belongs to the host audio backend that
 calls Melos.
 
-No physical audio device validation is claimed for 1.0.0. In the build
+No physical audio device validation is claimed for 1.0.1. In the build
 environment used for this release, no user-accessible audio device (`/dev/snd`)
 was available for a playback test, so no hardware latency/xrun claim is made.
 The synthetic 8 kHz, 48 kHz, and 192 kHz rate tests validate only the DSP and

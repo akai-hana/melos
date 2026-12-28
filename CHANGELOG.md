@@ -3,6 +3,15 @@
 All notable changes to Melos are documented here. The project follows semantic
 versioning; the public C ABI is versioned with `MEL_ABI_VERSION`.
 
+## 1.0.1 - 2026-12-28
+
+Patch release with documentation and packaging polish.
+
+### Changes
+
+- Bumped version to 1.0.1.
+- Added `melos` as a manual-page alias in `man/mel.3` alongside `mel`.
+
 ## 1.0.0 - 2026-12-28
 
 First stable release: neutral core, optional score/effects modules, coherent
