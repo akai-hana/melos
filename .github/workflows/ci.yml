@@ -62,7 +62,7 @@ jobs:
             cflags: -Wall -Wextra -Wpedantic -Werror
             cmake_args: ""
           - name: macOS Clang strict
-            os: macos-latest
+            os: macos-15-intel
             cflags: -Wall -Wextra -Wpedantic -Werror
             cmake_args: ""
           - name: Windows MSVC static
