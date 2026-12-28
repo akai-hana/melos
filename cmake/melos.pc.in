@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MPL-2.0
+prefix=@MEL_PC_PREFIX@
+exec_prefix=${prefix}
+libdir=@MEL_PC_LIBDIR@
+includedir=@MEL_PC_INCLUDEDIR@
+
+Name: melos
+Description: Dependency-free procedural synthesis, sample playback, and mixing runtime
+Version: @PROJECT_VERSION@
+Requires: @MEL_PC_REQUIRES@
+Libs: @MEL_PC_LIBS@
+Libs.private: @MEL_PC_LIBS_PRIVATE@
+Cflags: @MEL_PC_CFLAGS@

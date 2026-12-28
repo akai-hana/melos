@@ -1,0 +1,246 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  cmake-default:
+    name: CMake default (strict warnings, tools)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mandoc pkg-config python3
+      - name: Configure
+        run: >
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_C_FLAGS="-Wall -Wextra -Wpedantic -Werror"
+          -DMEL_BUILD_TOOLS=ON
+      - name: Build
+        run: cmake --build build --parallel 2
+      - name: Test (includes docs coverage and manpage lint)
+        run: ctest --test-dir build --output-on-failure
+      - name: Smoke-run examples and tools
+        run: |
+          ./build/mel_example_minimal_synth
+          ./build/mel_example_custom_generator
+          ./build/mel_example_score_effects
+          ./build/mel_bake --out "$RUNNER_TEMP/ci-bake.wav" --rate 8000 --seconds 0.1 --seed 7
+          ./build/mel_bench --rate 8000 --block 64 --seconds 0.1 --voices 4 --max-cpu-percent 10000
+
+  cmake-minimal:
+    name: CMake minimal core (strict warnings)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mandoc pkg-config python3
+      - name: Configure
+        run: >
+          cmake -S . -B build-minimal -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_C_FLAGS="-Wall -Wextra -Wpedantic -Werror"
+          -DMEL_ENABLE_SCORE=OFF -DMEL_ENABLE_EFFECTS=OFF
+      - name: Build
+        run: cmake --build build-minimal --parallel 2
+      - name: Test
+        run: ctest --test-dir build-minimal --output-on-failure
+
+  cmake-platforms:
+    name: CMake platform (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux GCC strict
+            os: ubuntu-latest
+            cflags: -Wall -Wextra -Wpedantic -Werror
+            cmake_args: ""
+          - name: macOS Clang strict
+            os: macos-latest
+            cflags: -Wall -Wextra -Wpedantic -Werror
+            cmake_args: ""
+          - name: Windows MSVC static
+            os: windows-latest
+            cflags: ""
+            cmake_args: ""
+          - name: Windows MSVC shared tools
+            os: windows-latest
+            cflags: ""
+            cmake_args: "-DBUILD_SHARED_LIBS=ON -DMEL_BUILD_TOOLS=ON"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        shell: bash
+        run: >
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_C_FLAGS="${{ matrix.cflags }}"
+          ${{ matrix.cmake_args }}
+      - name: Build
+        shell: bash
+        run: cmake --build build --config Release --parallel 2
+      - name: Test
+        shell: bash
+        run: ctest --test-dir build -C Release --output-on-failure
+
+  windows-install-consumer:
+    name: Windows install consumer (CMake, shared, MSVC)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure, build and install
+        shell: bash
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=ON \
+            -DMEL_BUILD_TESTS=OFF -DMEL_BUILD_EXAMPLES=OFF -DMEL_BUILD_TOOLS=OFF \
+            -DMEL_MAX_VOICES=8 -DMEL_MAX_STEPS=16 \
+            -DCMAKE_INSTALL_PREFIX="$PWD/prefix"
+          cmake --build build --config Release --parallel 2
+          cmake --install build --config Release
+      - name: Build and run CMake consumer
+        shell: bash
+        run: |
+          cmake -S tests/consumer -B consumer-build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$PWD/prefix" \
+            -DMEL_CONSUMER_MODE=full \
+            -DMEL_CONSUMER_EXPECT_CAPACITY=ON \
+            -DMEL_CONSUMER_WITH_ECHEIA=OFF
+          cmake --build consumer-build --config Release --parallel 2
+          cmake -E env "PATH=$PWD/prefix/bin:$PATH" ./consumer-build/Release/consumer.exe
+
+  sanitizers:
+    name: Sanitizers (ASan + UBSan, strict warnings)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang mandoc pkg-config python3
+      - name: Configure
+        run: >
+          cmake -S . -B build-sanitize -DCMAKE_BUILD_TYPE=Debug
+          -DCMAKE_C_COMPILER=clang
+          -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Wpedantic -Werror"
+          -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+      - name: Build
+        run: cmake --build build-sanitize --parallel 2
+      - name: Test
+        env:
+          ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: ctest --test-dir build-sanitize --output-on-failure
+
+  zig:
+    name: Zig build and tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Test default build
+        run: zig build test
+      - name: Test score-only and effects-only bindings
+        run: |
+          zig build test -Dscore=true -Deffects=false
+          zig build test -Dscore=false -Deffects=true
+      - name: Build core-only
+        run: zig build -Dscore=false -Deffects=false
+      - name: Build optional tools
+        run: zig build -Dtools=true
+      - name: Check install contents
+        run: |
+          rm -rf zig-out
+          zig build --prefix "$PWD/zig-install"
+          test -f zig-install/include/mel.h
+          test -f zig-install/include/mel_score.h
+          test -f zig-install/include/mel_effects.h
+          test ! -e zig-install/include/mel_echeia.h
+          test ! -e zig-install/include/mel_steam.h
+          test -f zig-install/share/man/man3/mel.3
+          test -f zig-install/share/doc/melos/docs/VALIDATION.md
+          test -f zig-install/share/doc/melos/docs/STABILITY.md
+          rm -rf zig-out zig-install
+          zig build -Dtools=true --prefix "$PWD/zig-install"
+          test -x zig-install/bin/mel_bake
+          test -x zig-install/bin/mel_bench
+
+  install-consumers:
+    name: Install consumers (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Ubuntu CMake + pkg-config + Echeia
+            os: ubuntu-latest
+            echeia: true
+            install: sudo apt-get update && sudo apt-get install -y mandoc pkg-config python3
+          - name: macOS CMake + pkg-config
+            os: macos-latest
+            echeia: false
+            install: brew install pkg-config
+    steps:
+      - uses: actions/checkout@v4
+      - name: Echeia checkout (2.0.0)
+        if: matrix.echeia
+        id: echeia
+        uses: actions/checkout@v4
+        with:
+          repository: akai-hana/echeia
+          ref: 2.0.0
+          path: echeia
+          fetch-depth: 1
+      - name: Install tools
+        shell: bash
+        run: ${{ matrix.install }}
+      - name: Installed-package smoke tests
+        shell: bash
+        run: |
+          export MEL_CONSUMER_WORK="$RUNNER_TEMP/melos-consumer"
+          if [ "${{ matrix.echeia }}" = "true" ]; then
+            test -f echeia/CMakeLists.txt
+            export ECHEIA_DIR="$PWD/echeia"
+            export MEL_REQUIRE_ECHEIA=1
+          fi
+          sh tests/test_install_consumer.sh
+
+  source-archive:
+    name: Source archive (clean git archive, CMake + Zig)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mandoc pkg-config python3
+      - name: Extract clean git archive
+        run: |
+          mkdir -p "$RUNNER_TEMP/melos-archive"
+          git archive --format=tar HEAD | tar -x -C "$RUNNER_TEMP/melos-archive"
+          test -f "$RUNNER_TEMP/melos-archive/CMakeLists.txt"
+          test -f "$RUNNER_TEMP/melos-archive/build.zig"
+          test ! -e "$RUNNER_TEMP/melos-archive/tests/__pycache__"
+      - name: Build and test CMake from archive
+        working-directory: ${{ runner.temp }}/melos-archive
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_FLAGS="-Wall -Wextra -Wpedantic -Werror" \
+            -DMEL_BUILD_TOOLS=ON
+          cmake --build build --parallel 2
+          ctest --test-dir build --output-on-failure
+      - name: Build and test Zig from archive
+        working-directory: ${{ runner.temp }}/melos-archive
+        run: |
+          zig build test
+          zig build -Dscore=false -Deffects=false

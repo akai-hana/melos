@@ -1,0 +1,100 @@
+.Dd December 28, 2026
+.Dt MEL_ECHEIA 3
+.Os Melos 1.0.0
+.Sh NAME
+.Nm mel_echeia
+.Nd optional Echeia renderer adapter for Melos
+.Sh SYNOPSIS
+.In mel_echeia.h
+.Sh DESCRIPTION
+The optional adapter implements Echeia's replaceable renderer ABI and owns one
+Melos runtime.
+Echeia owns the backend, render clock, event queue, block chunking, and final
+output guard.
+The adapter state is caller-owned and must remain at a stable address until the
+Echeia engine is destroyed.
+.Pp
+.Vt mel_echeia_config
+contains
+.Va name ,
+.Va max_block_frames ,
+.Va preferred_block_frames ,
+.Va runtime ,
+.Va configure ,
+.Va teardown ,
+and
+.Va user .
+.Fn mel_echeia_config_default "config"
+fills a name of
+.Dq mel ,
+a maximum block of 256 frames, a preferred block of 64 frames, and default
+runtime settings with sample rate zero meaning adopt the engine rate.
+A non-zero runtime rate must match the engine's renderer rate or creation is
+rejected.
+.Vt mel_echeia_configure_fn
+is called once from renderer initialization on the engine owner thread before
+activation, with
+.Va user
+and the runtime.
+It returns zero on success and non-zero to abort creation.
+If set,
+.Vt mel_echeia_teardown_fn
+is called with
+.Va user
+and the runtime before the adapter destroys it, both on engine shutdown and
+after a failed configure callback.
+.Pp
+.Vt mel_echeia_adapter
+contains
+.Va runtime ,
+.Va config ,
+.Va initialized ,
+.Va failed ,
+.Va shutdown_done ,
+and
+.Va error .
+.Fn mel_echeia_renderer "adapter"
+returns an
+.Vt ech_renderer
+descriptor by value for
+.Xr ech_create_with_renderer 3 .
+The adapter advertises no legacy PCM capability, so legacy Echeia play, stop,
+and update calls are rejected by the engine.
+.Pp
+.Fn mel_echeia_runtime "adapter"
+returns the active runtime for controls and state queries, or
+.Dv NULL .
+While the adapter is active, callers must not call
+.Fn mel_runtime_post_event
+or
+.Fn mel_runtime_play
+directly; the adapter owns the runtime's event producer and all events must go
+through
+.Fn mel_echeia_send .
+.Fn mel_echeia_send "engine" "event"
+posts a
+.Vt mel_event
+through Echeia's bounded user-event queue using event type
+.Dv MEL_ECHEIA_EVENT
+with a mel event payload.
+It returns
+.Dv ECH_ERR_INVALID
+for null arguments or another Echeia status.
+The adapter ignores any block-level master gain and uses
+.Dv MEL_CONTROL_MASTER_GAIN
+as the authoritative master control.
+.Fn mel_echeia_error "adapter"
+returns the latched error text or
+.Dv NULL
+while healthy.
+.Pp
+The adapter is built only when the package is configured with
+.Dv MEL_ENABLE_ECHEIA
+and a valid
+.Dv MEL_ECHEIA_DIR .
+Its header and library are installed only when built.
+.Sh SEE ALSO
+.Xr mel 3 ,
+.Xr echeia 3
+.Sh AUTHORS
+.An Melos contributors

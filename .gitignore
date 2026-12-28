@@ -1,6 +1,9 @@
 build/
 zig-out/
+zig-install/
 .zig-cache/
 zig-cache/
 *.wav
 *.flac
+__pycache__/
+*.py[co]

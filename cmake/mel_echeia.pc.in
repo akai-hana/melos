@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MPL-2.0
+prefix=@MEL_PC_PREFIX@
+exec_prefix=${prefix}
+libdir=@MEL_PC_LIBDIR@
+includedir=@MEL_PC_INCLUDEDIR@
+
+Name: mel_echeia
+Description: Echeia renderer adapter for the Melos synthesis runtime
+Version: @PROJECT_VERSION@
+Requires: melos echeia
+Libs: -L${libdir} -lmel_echeia
+Cflags: -I${includedir}

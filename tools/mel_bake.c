@@ -1,11 +1,13 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 /*
- * Deterministic offline bake tool for the default Melos demo score.
+ * Deterministic offline bake tool for a caller-defined Melos demo score.
  * Emits interleaved stereo 16-bit PCM WAV (or 32-bit float WAV with --float).
  * FLAC is intentionally not linked into the core; convert the WAV with:
  *   flac --best --keep-foreign-metadata baked.wav
  */
 #include "mel.h"
+#include "mel_effects.h"
+#include "mel_score.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -14,7 +16,8 @@
 #include <string.h>
 
 static void put_u16(FILE *f, uint16_t v) {
-    unsigned char b[2] = {(unsigned char)(v & 0xffu), (unsigned char)(v >> 8)};
+    unsigned char b[2] = {(unsigned char)(v & 0xffu),
+                          (unsigned char)(v >> 8)};
     fwrite(b, 1, 2, f);
 }
 
@@ -26,10 +29,8 @@ static void put_u32(FILE *f, uint32_t v) {
     fwrite(b, 1, 4, f);
 }
 
-static int write_wav(const char *path, uint32_t rate, uint32_t frames,
-                     const float *interleaved, int use_float) {
-    FILE *f = fopen(path, "wb");
-    if (!f) return 0;
+static int write_wav_header(FILE *f, uint32_t rate, uint32_t frames,
+                            int use_float) {
     const uint16_t channels = 2;
     const uint16_t bits = use_float ? 32 : 16;
     const uint32_t data_bytes = frames * channels * (bits / 8u);
@@ -46,15 +47,20 @@ static int write_wav(const char *path, uint32_t rate, uint32_t frames,
     put_u16(f, bits);
     fwrite("data", 1, 4, f);
     put_u32(f, data_bytes);
-    for (uint32_t i = 0; i < frames * channels; ++i) {
+    return ferror(f) == 0;
+}
+
+static int write_wav_samples(FILE *f, const float *interleaved,
+                             size_t sample_count, int use_float) {
+    for (size_t i = 0; i < sample_count; ++i) {
         float s = interleaved[i];
         if (!isfinite(s)) s = 0.0f;
         if (s > 1.0f) s = 1.0f;
         if (s < -1.0f) s = -1.0f;
         if (use_float) {
-            uint32_t bitsv;
-            memcpy(&bitsv, &s, 4);
-            put_u32(f, bitsv);
+            uint32_t bits;
+            memcpy(&bits, &s, 4);
+            put_u32(f, bits);
         } else {
             int32_t q = (int32_t)lrintf(s * 32767.0f);
             if (q > 32767) q = 32767;
@@ -62,110 +68,119 @@ static int write_wav(const char *path, uint32_t rate, uint32_t frames,
             put_u16(f, (uint16_t)(int16_t)q);
         }
     }
-    int ok = ferror(f) == 0;
-    if (fclose(f) != 0) ok = 0;
-    return ok;
+    return ferror(f) == 0;
 }
 
-static int configure_demo(mel_runtime *rt, uint32_t seed) {
-    mel_patch bass;
-    mel_patch_default(&bass);
-    bass.id = 1;
-    bass.kind = MEL_PATCH_MODAL;
-    bass.flags = MEL_PATCH_FLAG_MUSIC;
-    bass.partial_count = 2;
-    bass.base_freq = 55.0f;
-    bass.duration_s = 1.2f;
-    bass.gain = 0.28f;
-    bass.decay = 0.8f;
-    bass.seed = seed + 1u;
-    if (mel_runtime_register_patch(rt, &bass) != MEL_OK) return 0;
+static mel_score_step make_step(uint32_t patch_id, float velocity,
+                                float pitch, float gain_scale) {
+    mel_score_step step;
+    memset(&step, 0, sizeof(step));
+    step.patch_id = patch_id;
+    step.velocity = velocity;
+    step.pitch = pitch;
+    step.decay_scale = 1.0f;
+    step.gain_scale = gain_scale;
+    return step;
+}
 
-    mel_patch arp;
-    mel_patch_default(&arp);
-    arp.id = 2;
-    arp.kind = MEL_PATCH_TONE;
-    arp.flags = MEL_PATCH_FLAG_MUSIC;
-    arp.base_freq = 220.0f;
-    arp.duration_s = 0.22f;
-    arp.gain = 0.18f;
-    arp.brightness = 0.55f;
-    arp.ratio = 2.0f;
-    arp.seed = seed + 2u;
-    if (mel_runtime_register_patch(rt, &arp) != MEL_OK) return 0;
+static int register_demo_patches(mel_runtime *rt, uint32_t seed) {
+    mel_patch patch;
 
-    mel_patch pad;
-    mel_patch_default(&pad);
-    pad.id = 3;
-    pad.kind = MEL_PATCH_TONE;
-    pad.flags = MEL_PATCH_FLAG_MUSIC;
-    pad.base_freq = 110.0f;
-    pad.duration_s = 2.4f;
-    pad.attack_s = 0.35f;
-    pad.gain = 0.12f;
-    pad.brightness = 0.25f;
-    pad.ratio = 1.0f;
-    pad.seed = seed + 3u;
-    if (mel_runtime_register_patch(rt, &pad) != MEL_OK) return 0;
+    mel_patch_init(&patch, 1, MEL_PATCH_MODAL);
+    patch.params.modal.partial_count = 2;
+    patch.base_freq = 55.0f;
+    patch.duration_s = 1.2f;
+    patch.gain = 0.28f;
+    patch.decay = 0.8f;
+    patch.seed = seed + 1u;
+    if (mel_runtime_register_patch(rt, &patch) != MEL_OK) return 0;
 
-    mel_patch perc;
-    mel_patch_default(&perc);
-    perc.id = 4;
-    perc.kind = MEL_PATCH_NOISE;
-    perc.flags = MEL_PATCH_FLAG_MUSIC;
-    perc.base_freq = 1800.0f;
-    perc.duration_s = 0.08f;
-    perc.gain = 0.15f;
-    perc.decay = 1.5f;
-    perc.seed = seed + 4u;
-    if (mel_runtime_register_patch(rt, &perc) != MEL_OK) return 0;
+    mel_patch_init(&patch, 2, MEL_PATCH_TONE);
+    patch.base_freq = 220.0f;
+    patch.duration_s = 0.22f;
+    patch.gain = 0.18f;
+    patch.brightness = 0.55f;
+    patch.seed = seed + 2u;
+    if (mel_runtime_register_patch(rt, &patch) != MEL_OK) return 0;
 
-    mel_layer_config layers[4];
-    memset(layers, 0, sizeof(layers));
-    layers[0].patch_id = 1;
-    layers[0].role = MEL_LAYER_BASS;
-    layers[0].step_mask = 0x1111u;
-    layers[0].steps = 16;
-    layers[0].gain = 0.9f;
-    layers[0].base_freq = 55.0f;
-    layers[0].min_energy = 0.0f;
-    layers[1].patch_id = 2;
-    layers[1].role = MEL_LAYER_ARP;
-    layers[1].step_mask = 0x5555u;
-    layers[1].steps = 16;
-    layers[1].gain = 0.85f;
-    layers[1].base_freq = 220.0f;
-    layers[1].min_energy = 0.25f;
-    layers[2].patch_id = 3;
-    layers[2].role = MEL_LAYER_PAD;
-    layers[2].step_mask = 0x0001u;
-    layers[2].steps = 16;
-    layers[2].gain = 0.8f;
-    layers[2].base_freq = 110.0f;
-    layers[2].min_energy = 0.1f;
-    layers[3].patch_id = 4;
-    layers[3].role = MEL_LAYER_PERC;
-    layers[3].step_mask = 0x8888u;
-    layers[3].steps = 16;
-    layers[3].gain = 0.7f;
-    layers[3].base_freq = 1800.0f;
-    layers[3].min_energy = 0.45f;
-    if (mel_runtime_configure_score(rt, 128.0f, 4, 4, layers, 4) != MEL_OK)
-        return 0;
+    mel_patch_init(&patch, 3, MEL_PATCH_TONE);
+    patch.base_freq = 110.0f;
+    patch.duration_s = 2.4f;
+    patch.attack_s = 0.35f;
+    patch.gain = 0.12f;
+    patch.brightness = 0.25f;
+    patch.seed = seed + 3u;
+    if (mel_runtime_register_patch(rt, &patch) != MEL_OK) return 0;
 
-    mel_effects_config fx;
-    mel_effects_config_default(&fx);
-    fx.delay_time_s = 0.28f;
-    fx.delay_feedback = 0.32f;
-    fx.delay_mix = 0.18f;
-    fx.chorus_depth_s = 0.004f;
-    fx.chorus_mix = 0.14f;
-    fx.drive = 1.15f;
-    fx.duck_depth = 0.55f;
-    fx.duck_release_s = 0.35f;
-    fx.music_gain = 0.9f;
-    fx.sfx_gain = 1.0f;
-    return mel_runtime_configure_effects(rt, &fx) == MEL_OK;
+    mel_patch_init(&patch, 4, MEL_PATCH_NOISE);
+    patch.base_freq = 1800.0f;
+    patch.duration_s = 0.08f;
+    patch.gain = 0.15f;
+    patch.decay = 1.5f;
+    patch.seed = seed + 4u;
+    if (mel_runtime_register_patch(rt, &patch) != MEL_OK) return 0;
+
+    return 1;
+}
+
+static int configure_demo_score(mel_runtime *rt) {
+    mel_score_track tracks[4];
+    memset(tracks, 0, sizeof(tracks));
+
+    tracks[0].pattern_a_steps = 16;
+    for (uint32_t i = 0; i < 16; i += 4)
+        tracks[0].pattern_a[i] = make_step(1, 0.9f, 1.0f, 1.0f);
+
+    tracks[1].pattern_a_steps = 16;
+    tracks[1].pattern_b_steps = 16;
+    tracks[1].pattern_b_every_bars = 2;
+    static const float arp_pitches[8] = {
+        1.0f, 1.25f, 1.5f, 2.0f, 1.5f, 1.25f, 1.0f, 0.75f
+    };
+    for (uint32_t i = 0; i < 16; i += 2) {
+        const float pitch = arp_pitches[(i / 2u) % 8u];
+        tracks[1].pattern_a[i] = make_step(2, 0.7f, pitch, 0.9f);
+        tracks[1].pattern_b[i] =
+            make_step(2, 0.65f, pitch * 2.0f, 0.8f);
+    }
+
+    tracks[2].pattern_a_steps = 16;
+    tracks[2].pattern_a[0] = make_step(3, 0.8f, 0.5f, 1.0f);
+    tracks[2].pattern_a[1] = make_step(3, 0.5f, 0.75f, 1.0f);
+
+    tracks[3].pattern_a_steps = 16;
+    tracks[3].pattern_a[12] = make_step(4, 0.7f, 1.0f, 1.0f);
+    tracks[3].pattern_a[14] = make_step(4, 0.55f, 1.15f, 1.0f);
+
+    mel_score_config score;
+    mel_score_config_default(&score);
+    score.bpm = 128.0f;
+    score.beats_per_bar = 4;
+    score.steps_per_beat = 4;
+    score.tracks = tracks;
+    score.track_count = 4;
+    return mel_score_attach(rt, &score) == MEL_OK;
+}
+
+static mel_effects *configure_demo_effects(mel_runtime *rt, uint32_t rate) {
+    mel_effects *fx = mel_effects_create(rate, NULL, 0);
+    if (!fx) return NULL;
+    mel_effects_config config;
+    mel_effects_config_default(&config);
+    config.delay_time_s = 0.28f;
+    config.delay_feedback = 0.32f;
+    config.delay_mix = 0.18f;
+    config.chorus_depth_s = 0.004f;
+    config.chorus_mix = 0.14f;
+    config.drive = 1.15f;
+    config.duck_depth = 0.55f;
+    config.duck_release_s = 0.35f;
+    if (mel_effects_configure(fx, &config) != MEL_OK ||
+        mel_effects_attach(fx, rt) != MEL_OK) {
+        mel_effects_destroy(fx);
+        return NULL;
+    }
+    return fx;
 }
 
 static void usage(void) {
@@ -184,16 +199,28 @@ int main(int argc, char **argv) {
         if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) {
             out_path = argv[++i];
         } else if (strcmp(argv[i], "--rate") == 0 && i + 1 < argc) {
-            long v = strtol(argv[++i], NULL, 10);
-            if (v < 8000 || v > 192000) {
+            char *end = NULL;
+            long v = strtol(argv[++i], &end, 10);
+            if (!end || *end != '\0' || v < 8000 || v > 192000) {
                 usage();
                 return 2;
             }
             rate = (uint32_t)v;
         } else if (strcmp(argv[i], "--seconds") == 0 && i + 1 < argc) {
-            seconds = strtod(argv[++i], NULL);
+            char *end = NULL;
+            seconds = strtod(argv[++i], &end);
+            if (!end || *end != '\0') {
+                usage();
+                return 2;
+            }
         } else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) {
-            seed = (uint32_t)strtoul(argv[++i], NULL, 10);
+            char *end = NULL;
+            unsigned long v = strtoul(argv[++i], &end, 10);
+            if (!end || *end != '\0' || v > UINT32_MAX) {
+                usage();
+                return 2;
+            }
+            seed = (uint32_t)v;
         } else if (strcmp(argv[i], "--float") == 0) {
             use_float = 1;
         } else {
@@ -201,59 +228,74 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
-    if (!out_path || !(seconds > 0.0) || seconds > 600.0) {
+    if (!out_path || !isfinite(seconds) || !(seconds > 0.0) ||
+        seconds > 600.0) {
         usage();
         return 2;
     }
-    uint32_t frames = (uint32_t)llround(seconds * (double)rate);
+    const double exact_frames = seconds * (double)rate;
+    if (exact_frames > (double)UINT32_MAX) {
+        fprintf(stderr, "mel_bake: duration is too long\n");
+        return 2;
+    }
+    const uint32_t frames = (uint32_t)llround(exact_frames);
+    if (frames == 0u || (uint64_t)frames > (UINT32_MAX - 36u) / 4u) {
+        fprintf(stderr, "mel_bake: duration is out of range\n");
+        return 2;
+    }
+
     mel_runtime_config cfg;
     mel_runtime_config_default(&cfg);
     cfg.seed = seed;
-    cfg.max_voices = 32;
     cfg.sample_rate = rate;
+    cfg.master_gain = 0.85f;
     char err[128];
-    mel_runtime *rt = mel_runtime_create(&cfg, rate, err, sizeof(err));
+    mel_runtime *rt = mel_runtime_create(&cfg, err, sizeof(err));
     if (!rt) {
         fprintf(stderr, "mel_bake: create failed: %s\n", err);
         return 1;
     }
-    if (!configure_demo(rt, seed)) {
+    if (!register_demo_patches(rt, seed) || !configure_demo_score(rt)) {
         fprintf(stderr, "mel_bake: demo configuration failed\n");
         mel_runtime_destroy(rt);
         return 1;
     }
-    mel_runtime_set_control(rt, MEL_CONTROL_ENERGY, 0.75f);
-    mel_runtime_set_control(rt, MEL_CONTROL_MOD_2, 0.3f);
-    mel_runtime_set_control(rt, MEL_CONTROL_MOD_3, 0.6f);
-
-    float *mix = (float *)malloc((size_t)frames * 2u * sizeof(float));
-    if (!mix) {
-        fprintf(stderr, "mel_bake: out of memory\n");
+    mel_effects *fx = configure_demo_effects(rt, rate);
+    if (!fx) {
+        fprintf(stderr, "mel_bake: effects configuration failed\n");
         mel_runtime_destroy(rt);
         return 1;
     }
+
+    FILE *out = fopen(out_path, "wb");
+    if (!out || !write_wav_header(out, rate, frames, use_float)) {
+        if (out) fclose(out);
+        fprintf(stderr, "mel_bake: could not write %s\n", out_path);
+        mel_effects_destroy(fx);
+        mel_runtime_destroy(rt);
+        return 1;
+    }
+
     const uint32_t block = 512u;
-    uint64_t index = 0;
     float block_buf[512u * 2u];
+    uint64_t index = 0;
+    int ok = 1;
     while (index < frames) {
         uint32_t n = frames - (uint32_t)index;
         if (n > block) n = block;
-        uint64_t anchor = index * 1000000000ull / rate;
-        if (mel_runtime_render(rt, block_buf, n, index, anchor, 1.0f) !=
-            MEL_OK) {
-            fprintf(stderr, "mel_bake: render failed\n");
-            free(mix);
-            mel_runtime_destroy(rt);
-            return 1;
+        const uint64_t anchor = index * 1000000000ull / rate;
+        if (mel_runtime_render(rt, block_buf, n, index, anchor) != MEL_OK ||
+            !write_wav_samples(out, block_buf, (size_t)n * 2u, use_float)) {
+            ok = 0;
+            break;
         }
-        memcpy(mix + (size_t)index * 2u, block_buf,
-               (size_t)n * 2u * sizeof(float));
         index += n;
     }
-    int ok = write_wav(out_path, rate, frames, mix, use_float);
+    if (fclose(out) != 0) ok = 0;
+
     mel_runtime_stats stats;
     mel_runtime_get_stats(rt, &stats);
-    free(mix);
+    mel_effects_destroy(fx);
     mel_runtime_destroy(rt);
     if (!ok) {
         fprintf(stderr, "mel_bake: could not write %s\n", out_path);

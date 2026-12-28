@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: MPL-2.0
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+include("${CMAKE_CURRENT_LIST_DIR}/melosTargets.cmake")
+
+set(melos_core_FOUND TRUE)
+set(melos_score_FOUND @MEL_CONFIG_SCORE_FOUND@)
+set(melos_effects_FOUND @MEL_CONFIG_EFFECTS_FOUND@)
+set(melos_echeia_FOUND FALSE)
+if(@MEL_CONFIG_ECHEIA_FOUND@ AND "echeia" IN_LIST melos_FIND_COMPONENTS)
+    find_dependency(echeia CONFIG)
+    include("${CMAKE_CURRENT_LIST_DIR}/melosEcheiaTargets.cmake")
+    set(melos_echeia_FOUND TRUE)
+endif()
+
+foreach(_mel_component IN LISTS melos_FIND_COMPONENTS)
+    if(NOT melos_${_mel_component}_FOUND)
+        set(melos_${_mel_component}_FOUND FALSE)
+    endif()
+endforeach()
+
+check_required_components(melos)

@@ -1,0 +1,99 @@
+.Dd December 28, 2026
+.Dt MEL_SCORE 3
+.Os Melos 1.0.0
+.Sh NAME
+.Nm mel_score
+.Nd optional generic step sequencer for Melos
+.Sh SYNOPSIS
+.In mel_score.h
+.Sh DESCRIPTION
+The score module is an optional, data-driven step sequencer layered on the
+Melos core.
+It contains no built-in melody, instrument roles, or music presets.
+All steps are supplied by the caller and are copied when attached.
+.Pp
+.Vt mel_score_step
+describes one step with
+.Va patch_id ,
+.Va bus ,
+.Va flags ,
+.Va priority ,
+.Va velocity ,
+.Va pitch ,
+.Va brightness_delta ,
+.Va decay_scale ,
+and
+.Va gain_scale .
+A zero
+.Va patch_id
+is a rest.
+Fields follow the core event normalization rules.
+.Pp
+.Vt mel_score_track
+contains
+.Va pattern_a ,
+.Va pattern_a_steps ,
+.Va pattern_b ,
+.Va pattern_b_steps ,
+and
+.Va pattern_b_every_bars .
+A zero
+.Va pattern_a_steps
+selects the smaller of 16 and
+.Dv MEL_MAX_STEPS .
+Pattern B is used on alternating multi-bar spans when both
+.Va pattern_b_steps
+and
+.Va pattern_b_every_bars
+are non-zero.
+.Pp
+.Vt mel_score_config
+contains
+.Va bpm ,
+.Va beats_per_bar ,
+.Va steps_per_beat ,
+.Va tracks ,
+.Va track_count ,
+.Va step_callback ,
+and
+.Va step_user .
+Valid values are finite BPM from 20 through 400, 1 through 16 beats per bar
+and steps per beat, and at most
+.Dv MEL_MAX_TRACKS
+tracks.
+A callback-only score with no tracks is valid.
+.Fn mel_score_config_default "config"
+fills defaults of 120 BPM, four beats per bar, four steps per beat, and no
+tracks or callbacks; a null argument is ignored.
+.Pp
+.Fn mel_score_attach "runtime" "config"
+copies and validates the score, replacing any previous score.
+A null config detaches.
+Validation is all-or-nothing: an invalid config returns
+.Dv MEL_ERR_INVALID
+and leaves the previous score unchanged; allocation failure returns
+.Dv MEL_ERR_FULL
+and also leaves it unchanged.
+Attach on the owner thread while rendering is quiescent.
+.Fn mel_score_detach "runtime"
+removes the active score and ignores null.
+Runtime destruction frees an attached score.
+.Pp
+A
+.Vt mel_step_callback
+is invoked on the render thread after each step's tracks are triggered with
+.Va user ,
+.Va step ,
+.Va bar ,
+and
+.Va step_in_bar .
+It must obey the core real-time rules.
+Steps are clocked from the runtime sample rate, BPM, and steps per beat.
+Paused renders freeze score progression, and runtime reset resets score state.
+Score steps are counted in
+.Va score_steps .
+.Sh SEE ALSO
+.Xr mel 3 ,
+.Xr mel_effects 3
+.Sh AUTHORS
+.An Melos contributors

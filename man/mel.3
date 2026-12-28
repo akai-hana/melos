@@ -1,0 +1,529 @@
+.Dd December 28, 2026
+.Dt MEL 3
+.Os Melos 1.0.0
+.Sh NAME
+.Nm mel
+.Nd dependency-free procedural synthesis, sample playback, and mixing runtime
+.Sh SYNOPSIS
+.In mel.h
+.Sh DESCRIPTION
+Melos is a fixed-capacity C11 audio core for procedural synthesis, sample
+playback, event intake, continuous controls, and stereo mixing.
+The optional
+.Xr mel_score 3
+and
+.Xr mel_effects 3
+modules add sequencing and post-mix effects; neither is required by the core.
+The optional
+.Xr mel_echeia 3
+adapter connects the runtime to an Echeia renderer.
+.Pp
+The public API uses the
+.Dv mel_
+function and type prefix and the
+.Dv MEL_
+macro prefix.
+Version information is exposed by
+.Dv MEL_VERSION_MAJOR ,
+.Dv MEL_VERSION_MINOR ,
+.Dv MEL_VERSION_PATCH ,
+.Dv MEL_VERSION_STRING ,
+and
+.Dv MEL_ABI_VERSION .
+This release is version 1.0.0 with ABI version 3.
+.Sh CORE MODEL AND THREADING
+A
+.Vt mel_runtime
+is created on an owner thread and normally rendered by that same thread.
+After setup, rendering must not allocate, acquire locks, perform file I/O,
+log, or block.
+A single producer thread may post events; any thread may update controls or
+request pause and reset.
+Diagnostics are published atomically after each rendered block.
+.Pp
+Pauses, resets, and pending events are applied at the next render call.
+An empty render with
+.Dv frames
+equal to zero drains queued events and publishes diagnostics without
+advancing rendered frames or score time.
+The final sanitization and limiter stage always runs after any caller
+post-processor, so output is always finite and clamped to
+[\-1, 1].
+.Sh RETURN CODES
+.Vt mel_result
+is the result-code enumeration used by functions returning
+.Vt int :
+.Bl -tag -width MEL_ERR_UNSUPPORTED
+.It Dv MEL_OK
+Success (0).
+.It Dv MEL_ERR_INVALID
+Invalid argument or configuration (\-1).
+.It Dv MEL_ERR_FULL
+Bounded capacity exhausted or out of memory (\-2).
+.It Dv MEL_ERR_UNSUPPORTED
+Optional feature unavailable (\-3).
+.El
+.Pp
+.Fn mel_result_message "result"
+returns a human-readable message and never returns
+.Dv NULL .
+.Sh COMPILE-TIME LIMITS
+The following limits are overrideable with matching compile-time definitions
+for both the library and its consumers.
+.Fn mel_get_limits "limits"
+copies the values compiled into the linked library into
+.Vt mel_limits ,
+including
+.Dv abi_version ,
+.Dv max_voices ,
+.Dv max_patches ,
+.Dv max_samples ,
+.Dv max_partials ,
+.Dv max_steps ,
+.Dv max_tracks ,
+.Dv generator_state_size ,
+.Dv event_queue_capacity ,
+.Dv pending_events ,
+.Dv drain_budget ,
+.Dv sample_rate_min ,
+.Dv sample_rate_max ,
+.Dv default_block_frames ,
+.Dv bus_count ,
+and
+.Dv control_count .
+.Bl -tag -width MEL_GENERATOR_STATE_SIZE
+.It Dv MEL_MAX_VOICES
+Maximum voice slots (default 64).
+.It Dv MEL_MAX_PATCHES
+Maximum patch slots (default 16).
+.It Dv MEL_MAX_SAMPLES
+Maximum sample descriptor slots (default 8).
+.It Dv MEL_MAX_PARTIALS
+Maximum modal partials per voice (default 4).
+.It Dv MEL_MAX_STEPS
+Maximum score steps per pattern (default 32, at most 32).
+.It Dv MEL_MAX_TRACKS
+Maximum score tracks (default 8).
+.It Dv MEL_GENERATOR_STATE_SIZE
+Floats of per-voice custom generator state (default 4).
+.It Dv MEL_EVENT_QUEUE_CAPACITY
+Single-producer event queue capacity (default 256; must be a power of two).
+.It Dv MEL_PENDING_EVENTS
+Future-event pending table capacity (default 128).
+.It Dv MEL_DRAIN_BUDGET
+Queued events drained per render (default 64).
+.It Dv MEL_SAMPLE_RATE_MIN
+Minimum sample rate (default 8000 Hz).
+.It Dv MEL_SAMPLE_RATE_MAX
+Maximum sample rate (default 192000 Hz).
+.It Dv MEL_DEFAULT_BLOCK_FRAMES
+Default block size hint (default 64 frames).
+.El
+.Pp
+The fixed core constants are
+.Dv MEL_BUS_COUNT
+(2),
+.Dv MEL_CONTROL_SLOTS
+(8),
+.Dv MEL_DEFAULT_MAX_VOICES
+(32),
+.Dv MEL_DEFAULT_SAMPLE_RATE
+(48000), and
+.Dv MEL_DEFAULT_CONTROL_SMOOTHING_S
+(0.03 seconds).
+Changing any capacity changes the ABI.
+.Sh RUNTIME CONFIGURATION AND LIFECYCLE
+.Vt mel_runtime_config
+contains
+.Va max_voices ,
+.Va seed ,
+.Va sample_rate ,
+.Va master_gain ,
+and
+.Va control_smoothing_s .
+.Fn mel_runtime_config_default "config"
+fills canonical defaults:
+.Va max_voices
+is the smaller of 32 and
+.Dv MEL_MAX_VOICES ;
+.Va seed
+is 0x4d454c4f;
+.Va sample_rate
+is 48000;
+.Va master_gain
+is 1;
+.Va control_smoothing_s
+is 0.03.
+A null config to
+.Fn mel_runtime_create "config" "err" "err_cap"
+uses defaults.
+A zero
+.Va max_voices
+means the default; values above
+.Dv MEL_MAX_VOICES
+are invalid.
+A zero sample rate means 48000; otherwise it must be in
+.Dv MEL_SAMPLE_RATE_MIN .. MEL_SAMPLE_RATE_MAX .
+Master gain must be finite in
+[0, 8];
+zero in a zero-initialized config means mute.
+Control smoothing must be finite and non-negative; zero selects the default.
+.Pp
+On failure
+.Fn mel_runtime_create
+returns
+.Dv NULL
+and writes one of
+.Dq mel: invalid config: sample_rate ,
+.Dq mel: invalid config: max_voices ,
+.Dq mel: invalid config: master_gain ,
+.Dq mel: invalid config: control_smoothing_s ,
+or
+.Dq mel: out of memory
+to
+.Va err
+when space is available.
+.Fn mel_runtime_sample_rate "runtime"
+and
+.Fn mel_runtime_max_voices "runtime"
+return the configured values or zero for
+.Dv NULL .
+.Fn mel_runtime_destroy "runtime"
+frees runtime-owned resources and ignores
+.Dv NULL .
+Destroy or detach attached effects first.
+.Fn mel_runtime_set_paused "runtime" "paused"
+and
+.Fn mel_runtime_is_paused "runtime"
+request and query pause.
+.Fn mel_runtime_reset "runtime" "seed"
+requests a reset at the next render call, clearing voices and pending events,
+resetting score state, and using a seed of 1 when given zero.
+.Sh PATCHES AND SAMPLES
+.Vt mel_patch_kind
+selects the synthesis algorithm:
+.Dv MEL_PATCH_MODAL ,
+.Dv MEL_PATCH_TRANSIENT ,
+.Dv MEL_PATCH_FM ,
+.Dv MEL_PATCH_TONE ,
+.Dv MEL_PATCH_NOISE ,
+.Dv MEL_PATCH_SAMPLE ,
+and
+.Dv MEL_PATCH_CUSTOM .
+.Vt mel_patch_params
+is a union with members
+.Va modal ,
+.Va transient ,
+.Va fm ,
+.Va sample ,
+and
+.Va custom .
+The matching member is selected by
+.Va kind :
+.Vt mel_modal_params
+has
+.Va partial_count
+and
+.Va stretch ;
+.Vt mel_transient_params
+has
+.Va sweep
+and
+.Va shimmer ;
+.Vt mel_fm_params
+has
+.Va ratio
+and
+.Va index ;
+.Vt mel_sample_params
+has
+.Va sample_id ;
+.Vt mel_custom_params
+has
+.Va generator ,
+.Va user ,
+and
+.Va state .
+.Pp
+.Vt mel_patch
+contains
+.Va id ,
+.Va kind ,
+.Va flags ,
+.Va base_freq ,
+.Va duration_s ,
+.Va gain ,
+.Va brightness ,
+.Va decay ,
+.Va attack_s ,
+.Va seed ,
+and
+.Va params .
+Flags are
+.Dv MEL_PATCH_FLAG_SPATIAL
+and zero.
+.Fn mel_patch_init "patch" "id" "kind"
+initializes valid defaults; sample and custom patches still require a valid
+sample id or non-null generator.
+.Fn mel_patch_validate "patch"
+returns
+.Dv MEL_OK
+or
+.Dv MEL_ERR_INVALID .
+.Fn mel_runtime_register_patch "runtime" "patch"
+validates and copies a patch, replacing an existing id or consuming a new
+slot, and returns
+.Dv MEL_ERR_FULL
+when slots are exhausted.
+.Pp
+.Vt mel_sample
+contains
+.Va id ,
+.Va samples ,
+.Va frames ,
+.Va channels ,
+.Va sample_rate ,
+.Va loop ,
+.Va loop_start ,
+and
+.Va loop_end .
+Sample audio data is interleaved float32 owned by the caller and must remain
+valid for the runtime lifetime; the runtime copies only the descriptor.
+.Fn mel_runtime_register_sample "runtime" "sample"
+replaces an existing id or consumes a slot and returns
+.Dv MEL_ERR_INVALID
+for malformed metadata or
+.Dv MEL_ERR_FULL
+when full.
+.Sh EVENTS AND TIMING
+.Vt mel_event_type
+has only
+.Dv MEL_EVENT_PLAY .
+.Vt mel_event
+contains
+.Va type ,
+.Va patch_id ,
+.Va bus ,
+.Va flags ,
+.Va seed ,
+.Va timestamp_ns ,
+.Va priority ,
+.Va velocity ,
+.Va pitch ,
+.Va brightness_delta ,
+.Va decay_scale ,
+.Va gain_scale ,
+and
+.Va position .
+Flags are
+.Dv MEL_EVENT_FLAG_HIGH_PRIORITY
+and
+.Dv MEL_EVENT_FLAG_SPATIAL .
+.Fn mel_event_init "event" "patch_id"
+and
+.Fn mel_event_init_play "event" "patch_id" "velocity" "pitch" "priority" "bus" "flags" "seed" "timestamp_ns"
+initialize events.
+.Fn mel_event_set_modulation "event" "brightness_delta" "decay_scale" "gain_scale"
+sanitizes modulation fields.
+.Pp
+.Fn mel_runtime_post_event "runtime" "event"
+posts from the single producer thread.
+Invalid type, bus, flags, or unknown patch returns
+.Dv MEL_ERR_INVALID .
+A full queue returns
+.Dv MEL_ERR_FULL
+and increments
+.Va dropped_events .
+.Fn mel_runtime_play "runtime" "patch_id" "velocity" "pitch" "priority" "bus" "flags" "seed" "timestamp_ns"
+is a convenience wrapper.
+Numeric event values are clamped at post and trigger time.
+A timestamp of zero is immediate.
+Otherwise future timestamps are mapped against the block frame index and
+anchor nanoseconds into the bounded pending table; past events apply at the
+current block start.
+Paused renders discard queued events and freeze score progression while
+active voices continue to age.
+.Pp
+Voice stealing is deterministic: the lowest-priority active voice is replaced,
+with lowest serial winning ties, and a new event must have strictly higher
+priority to steal.
+Missing samples, rejected voices, and missing spatial slots increment
+.Va dropped_voices .
+.Sh CONTROLS, BUSES, AND RENDERING
+.Dv MEL_CONTROL_SLOTS
+is the number of continuous control slots, and
+.Dv MEL_CONTROL_COUNT
+aliases it.
+.Vt mel_control_id
+defines
+.Dv MEL_CONTROL_MASTER_GAIN
+as control 0, which scales the stereo mix and is initialized from
+.Va config.master_gain .
+IDs 1 through 7 are caller-defined and store a smoothed value in
+[0, 1]
+with no built-in DSP.
+.Fn mel_runtime_set_control "runtime" "control" "value"
+sets a target and
+.Fn mel_runtime_get_control "runtime" "control"
+returns the target; invalid ids are ignored or return zero.
+Master gain clamps to
+[0, 8].
+.Pp
+.Fn mel_runtime_render "runtime" "out" "frames" "frame_index" "anchor_ns"
+renders interleaved stereo frames.
+Master gain comes only from the authoritative control and is smoothed.
+.Fn mel_runtime_set_post_process "runtime" "fn" "user"
+installs a
+.Vt mel_post_process_fn
+callback called once per non-empty block on post-master stereo;
+the core sanitizes and limits after it.
+A
+.Vt mel_generator_fn
+receives
+.Va user ,
+.Va state ,
+.Va age_s ,
+.Va dt ,
+.Va sample_rate ,
+.Va pitch ,
+.Va velocity ,
+.Va out_l ,
+and
+.Va out_r
+on the render thread and must obey all real-time rules.
+.Pp
+.Fn mel_runtime_render_buses "runtime" "stereo_2d" "dry_mono" "max_sources" "source_info" "frames" "frame_index" "anchor_ns"
+renders non-spatial voices to stereo and spatial voices to dry mono slots.
+The
+.Va dry_mono
+buffer is slot-major.
+Each
+.Vt mel_source_block
+contains
+.Va voice_index ,
+.Va patch_id ,
+.Va bus ,
+.Va flags ,
+.Va position ,
+and
+.Va gain .
+It returns the number of dry sources or
+.Dv MEL_ERR_INVALID ;
+spatial voices without a slot are dropped and counted.
+Dry spatial output is sanitized but does not receive master gain,
+post-processing, or the limiter.
+.Sh DIAGNOSTICS
+.Fn mel_runtime_get_stats "runtime" "stats"
+copies
+.Vt mel_runtime_stats
+with
+.Va dropped_events ,
+.Va rendered_frames ,
+.Va score_steps ,
+.Va dropped_voices ,
+.Va active_voices ,
+.Va pending_events ,
+and
+.Va dropped_future_events .
+.Fn mel_runtime_get_voice_info "runtime" "voice_index" "info"
+returns a published
+.Vt mel_voice_info
+containing
+.Va active ,
+.Va patch_id ,
+.Va bus ,
+.Va flags ,
+.Va block_source ,
+.Va priority ,
+.Va level ,
+and
+.Va position ;
+.Va block_source
+is
+.Dv UINT32_MAX
+when the voice is inactive or was not assigned a split-output source slot.
+.Fn mel_runtime_current_voice_level "runtime" "voice_index"
+returns the published atomic level or zero.
+These diagnostic queries are safe from another thread after a render or drain.
+.Sh EXAMPLES
+Minimal core-only setup and rendering loop:
+.Bd -literal -offset indent
+#include "mel.h"
+
+mel_runtime_config cfg;
+mel_runtime_config_default(&cfg);
+cfg.master_gain = 0.8f;
+char err[128];
+mel_runtime *rt = mel_runtime_create(&cfg, err, sizeof(err));
+if (!rt) return 1;
+
+mel_patch tone;
+mel_patch_init(&tone, 1, MEL_PATCH_TONE);
+tone.duration_s = 0.25f;
+tone.gain = 0.3f;
+mel_runtime_register_patch(rt, &tone);
+
+mel_event event;
+mel_event_init(&event, 1);
+mel_runtime_post_event(rt, &event);
+
+float stereo[MEL_DEFAULT_BLOCK_FRAMES * 2];
+mel_runtime_render(rt, stereo, MEL_DEFAULT_BLOCK_FRAMES, 0, 0);
+mel_runtime_destroy(rt);
+.Ed
+.Pp
+For a complete loop with frame-index and timestamp advancement, see
+.Pa examples/minimal_synth.c .
+A consumer built against an installed package can use the CMake target
+.Dv mel::melos
+or
+.Ql pkg-config --cflags --libs melos .
+.Sh BUILD AND INSTALL
+The core is a C11 library with no external dependencies beyond the C math
+library.
+CMake options include
+.Dv BUILD_SHARED_LIBS ,
+.Dv MEL_ENABLE_SCORE ,
+.Dv MEL_ENABLE_EFFECTS ,
+.Dv MEL_BUILD_EXAMPLES ,
+.Dv MEL_BUILD_TESTS ,
+.Dv MEL_BUILD_TOOLS
+(requires score and effects),
+.Dv MEL_ENABLE_ECHEIA
+with
+.Dv MEL_ECHEIA_DIR ,
+and the capacity macro overrides documented above.
+Installed CMake targets use the
+.Dv mel::
+namespace
+.Pq Dv mel::melos , Dv mel::mel_score , Dv mel::mel_effects , Dv mel::mel_echeia
+and a relocatable
+.Dv melos.pc
+file is provided for pkg-config consumers.
+Only headers, libraries, man pages, docs, and examples for built components are
+installed.
+When tools are enabled, the optional offline tools
+.Ql mel_bake
+and
+.Ql mel_bench
+are built.
+Both tools are gated by the score and effects build requirement;
+.Ql mel_bake
+uses both modules, while
+.Ql mel_bench
+uses the effects module and links the core.
+The stability/ABI policy is documented in
+.Pa docs/STABILITY.md
+and validation/benchmark scope in
+.Pa docs/VALIDATION.md .
+.Pp
+Changing a capacity macro is ABI-affecting and requires matching definitions
+for the library and its consumers; exported CMake targets and
+.Dv melos.pc
+carry configured overrides.
+.Sh SEE ALSO
+.Xr mel_score 3 ,
+.Xr mel_effects 3 ,
+.Xr mel_echeia 3
+.Sh AUTHORS
+.An Melos contributors

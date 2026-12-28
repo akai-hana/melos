@@ -1,240 +1,262 @@
 # Melos
 
-Melos is a dependency-free C11 audio core for procedural synthesis, sample
-playback, adaptive sample-clocked score, deterministic DSP, bounded event
-handling, and non-spatial stereo mixing. It is a general-purpose library that
-can sit below any host application and, optionally, behind Echeia's replaceable
-renderer ABI.
+Melos is a dependency-free C11 audio runtime for procedural synthesis, sample
+playback, bounded event and control intake, deterministic stereo mixing, and
+optional sequencing, effects, and Echeia transport integration. It is a neutral
+library with no host-application, game-engine, music-theory, OS audio backend,
+or mandatory codec dependency.
 
-The core has no dependency on Echeia, Steam Audio, a host application, raylib,
-or an OS audio backend. It has no mandatory codec dependency.
+**Release status:** version 1.0.0, core ABI version 3 (`MEL_ABI_VERSION`).
+This release establishes the stable 1.x public API and ABI 3 baseline; see
+[`docs/STABILITY.md`](docs/STABILITY.md). The core builds and runs without any
+optional module or adapter. Reference-host CPU results and the exact
+validation scope are documented in
+[`docs/VALIDATION.md`](docs/VALIDATION.md).
 
-The public C API uses the `mel_` function/type prefix and `MEL_` macro prefix.
-The package, repository, CMake library target, and Zig module remain named
-`melos`. Public headers are `mel.h`, `mel_echeia.h`, and `mel_steam.h`.
+## Public surfaces and optional components
 
-## What the core owns
+The core public header is `include/mel.h` and its library is `melos`.
+Everything else is optional and is built, installed, and documented only when
+selected:
 
-- Fixed-capacity synthesis voices (`MEL_MAX_VOICES`, default 64) with modal,
-  impact, FM, tone, noise, sample-playback, and host-supplied custom generator
-  patches.
-- A sample-clocked adaptive score (`bpm`, bars, steps per beat, up to 8 layers
-  with energy gates, step masks, patterns up to 32 steps, optional A/B bar
-  alternation, and an optional per-step callback). Zero built-in layers are
-  valid when a step callback is used.
-- Bounded lock-free SPSC event intake (256 entries, 64-event render drain
-  budget, 128-entry future/pending table).
-- Atomic continuous controls: `MEL_CONTROL_ENERGY`, `MEL_CONTROL_MOD_1..3`,
-  `MEL_CONTROL_MASTER_GAIN`, and `MEL_CONTROL_MUSIC_GAIN`.
-- Stereo effects chain with configurable delay/chorus, soft drive, ducking,
-  compressor threshold/ratio, limiter, and finite/range-safe output
-  sanitization.
-- Split buses for an optional spatial post module: dry mono spatial sources and
-  a separate non-spatial stereo bus, with no double spatialization.
-- Deterministic offline rendering; the same inputs produce the same output at
-  any block partition.
+| Component | Header | Library / target | CMake option |
+| --- | --- | --- | --- |
+| Core | `mel.h` | `melos` / `mel::melos` | always |
+| Generic score | `mel_score.h` | `mel_score` / `mel::mel_score` | `MEL_ENABLE_SCORE` |
+| Post-mix effects | `mel_effects.h` | `mel_effects` / `mel::mel_effects` | `MEL_ENABLE_EFFECTS` |
+| Echeia adapter | `mel_echeia.h` | `mel_echeia` / `mel::mel_echeia` | `MEL_ENABLE_ECHEIA` |
 
-Host-owned mappings, assets, codec loading, acoustic scene data, quality
-presets, and lifecycle integration belong above Melos.
+- **Core** owns fixed-capacity synthesis voices, caller-owned sample playback,
+  host custom generators, per-kind typed patch parameters, named event fields,
+  a bounded SPSC event queue with timestamped pending events, continuous
+  controls (master gain plus caller-defined slots), generic stereo buses,
+  dry-spatial/stereo split rendering, and atomic diagnostics. Final
+  sanitization and limiting are always active on the stereo output.
+- **Score** is a generic, data-driven step sequencer. It contains no built-in
+  melody, instrument roles, or presets; callers supply patterns and optional
+  step callbacks. See `man/mel_score.3`.
+- **Effects** is an opt-in post-mix module whose defaults are completely
+  bypassed. It installs through the core post-process seam; the core final
+  sanitizer and limiter remain authoritative. See `man/mel_effects.3`.
+- **Echeia** is an optional external renderer adapter. It requires an Echeia
+  checkout and is not part of the core dependency graph. See `man/mel_echeia.3`.
+- **Steam Audio** is not a shipping integration. A clearly marked,
+  unimplemented design sketch lives under `experimental/steam/`; it is not
+  built, installed, or advertised as working.
 
-## Public API overview
+The installed reference pages are `mel(3)`, `mel_score(3)`, `mel_effects(3)`,
+and `mel_echeia(3)`.
+
+## Minimal C example
+
+`examples/minimal_synth.c` is the complete runnable core-only example:
 
 ```c
 #include "mel.h"
 
-mel_runtime *rt = mel_runtime_create(NULL, 48000, NULL, 0);
-mel_limits limits;
-mel_get_limits(&limits); /* query compile-time limits at runtime */
+mel_runtime_config cfg;
+mel_runtime_config_default(&cfg);
+cfg.sample_rate = 48000;
+cfg.master_gain = 0.8f;
+
+char err[128];
+mel_runtime *rt = mel_runtime_create(&cfg, err, sizeof(err));
+if (!rt) { /* err contains the reason */ }
+
+mel_patch tone;
+mel_patch_init(&tone, 1, MEL_PATCH_TONE);
+tone.base_freq = 220.0f;
+tone.duration_s = 0.25f;
+tone.gain = 0.3f;
+mel_runtime_register_patch(rt, &tone);
+
+mel_event ev;
+mel_event_init(&ev, 1);            /* immediate play, velocity/pitch 1 */
+mel_runtime_post_event(rt, &ev);
+
+float block[MEL_DEFAULT_BLOCK_FRAMES * 2];
+mel_runtime_render(rt, block, MEL_DEFAULT_BLOCK_FRAMES, 0, 0);
+/* consume interleaved stereo block; advance frame_index and anchor_ns */
+mel_runtime_destroy(rt);
 ```
 
-### Compile-time limits
+Setup and creation may allocate. Render calls must not allocate, lock, perform
+I/O, log, or block. Custom generators and post-process callbacks run on the
+render thread and must follow the same rules. The core sanitizes and clamps
+the final stereo output even after a caller post-processor.
 
-All capacity limits are `#ifndef`-guarded macros in `mel.h` and can be
-overridden by the build system with matching `-D` definitions for both the
-library and its consumers. `mel_get_limits()` reports the limits the linked
-library was compiled with. The ABI version is `MEL_ABI_VERSION` (2 for 0.2.x).
+## Build, test, and install
 
-### Patches and controls
-
-Patch kinds are `MEL_PATCH_MODAL`, `MEL_PATCH_IMPACT`, `MEL_PATCH_FM`,
-`MEL_PATCH_TONE`, `MEL_PATCH_NOISE`, `MEL_PATCH_SAMPLE`, and
-`MEL_PATCH_CUSTOM`. A custom patch supplies a `mel_generator_fn` callback and
-optional per-voice initial state. The callback runs on the render thread and
-must be allocation-free, lock-free, I/O-free, finite, and bounded.
-
-Event flags are `MEL_EVENT_FLAG_DUCK_MUSIC`, `MEL_EVENT_FLAG_HIGH_PRIORITY`,
-`MEL_EVENT_FLAG_MUSIC`, and `MEL_EVENT_FLAG_SPATIAL`. Patch flags include
-`MEL_PATCH_FLAG_MUSIC`.
-
-The built-in score interprets `MEL_CONTROL_ENERGY` as layer energy/gating and
-`MEL_CONTROL_MOD_1..3` as timbral/rhythmic modulators. Applications map their
-own parameters onto those neutral controls. Each layer can configure
-`min_energy`, `steps`, `step_mask`, `pattern_b_mask`, and
-`pattern_b_every_bars`.
-
-A runtime can install `mel_step_callback` to receive step/bar timing on the
-render thread after built-in layer triggers. The callback must obey the same
-real-time rules as rendering. It is useful for deterministic control changes
-or custom sequencing alongside or instead of built-in layers.
-
-Effects configuration includes compressor controls
-(`compressor_threshold`, `compressor_ratio`) alongside delay, chorus, drive,
-ducking, and bus gains.
-
-## Real-time rules
-
-`mel_runtime_create()` allocates once on the owner thread. During
-`mel_runtime_render()` and `mel_runtime_render_buses()` there is no heap
-allocation, lock acquisition, file I/O, logging, JIT, or unbounded work. A
-single producer posts events through the bounded queue; continuous controls use
-atomic snapshots; the render thread smooths control changes per sample.
-
-`tests/test_no_alloc.c` verifies the render path under linker `--wrap` guards
-(CMake test `test_mel_no_alloc` on GNU/Clang UNIX toolchains).
-
-## Timing, lifecycle, and pauses
-
-- Events with `timestamp_ns == 0` apply at offset 0 immediately.
-- Non-zero timestamps are mapped against the block's `frame_index`/`anchor_ns`.
-  Past events apply at the current block start; far-future events stay in the
-  bounded pending table across calls without blocking the mix.
-- `frames == 0` with `out == NULL` is an event-drain call: no timeline advance,
-  no score advance, but events and lifecycle requests are consumed.
-- `mel_runtime_set_paused(rt, 1)` stops score advancement and new music
-  triggers while letting tails ring out. Resume continues from the deliberate
-  position with no wall-clock or FPS catch-up and drops stale queued events.
-- `mel_runtime_reset(rt, seed)` clears voices, pending events, score state,
-  effects, and restarts the score deterministically on the next render.
-- Voice allocation is deterministic. Higher priority wins; ties prefer the
-  oldest/lowest-priority free voice. Music voices are bounded by
-  `max_music_voices`; rejections increment `dropped_voices`.
-
-Lifecycles are applied at the next render call. Query `mel_runtime_get_stats()`
-after a render/event-drain to observe the applied state.
-
-## Optional Echeia adapter (compile-time selectable)
-
-`integrations/echeia/mel_echeia.{h,c}` implements Echeia's `ech_renderer`
-ABI. Echeia owns the device/backend, render clock, event queue, block chunking
-and final output guard. The adapter owns one Melos runtime:
-
-```c
-mel_echeia_adapter adapter = {0};
-mel_echeia_config cfg;
-mel_echeia_config_default(&cfg);
-cfg.configure = my_configure;     /* register patches/score/effects here */
-cfg.user = my_state;
-adapter.config = cfg;             /* adapter must remain at a stable address */
-
-ech_renderer renderer = mel_echeia_renderer(&adapter);
-ech_config ecfg = ech_config_default();
-ech *engine = ech_create_with_renderer(&ecfg, &renderer);
-if (!engine || !mel_echeia_runtime(&adapter)) {
-    /* init failure; configuration callback did not complete */
-}
-mel_event ev = {0};
-ev.type = MEL_EVENT_PLAY;
-ev.patch_id = 1;
-mel_echeia_send(engine, &ev);
-```
-
-The adapter advertises `caps = 0`, so Echeia rejects legacy PCM-source calls
-instead of routing them into Melos. Events use type `MEL_ECHEIA_EVENT`
-(`ECH_RENDER_EVENT_USER_MIN`) with a `mel_event` payload. `process()` does
-not allocate or lock; it translates events, calls Melos render (including
-zero-frame drains), and reports a render failure so Echeia can latch/silence
-safely. `shutdown()` destroys the runtime. The adapter state is caller-owned
-and must outlive the engine.
-
-Build the adapter with CMake:
+CMake 3.16+ with a C11 compiler builds the core, default optional modules
+(score and effects), examples, and tests:
 
 ```sh
-cmake -S . -B build -DMEL_ENABLE_ECHEIA=ON \
-  -DMEL_ECHEIA_DIR=/path/to/echeia
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ctest --test-dir build --output-on-failure
+cmake --install build --prefix /path/to/prefix
 ```
 
-## Optional Steam Audio module contract (pending SDK validation)
-
-`integrations/steam/mel_steam.{h,c}` defines the optional acoustic post
-boundary and acoustic proxy snapshot contract without adding any dependency to
-the core. The module takes:
-
-- `stereo_2d`: music/UI/non-spatial stereo bus from
-  `mel_runtime_render_buses()`.
-- `dry_mono` + `mel_source_block`: dry mono `SPATIAL` voices only.
-- An immutable `mel_acoustic_scene_snapshot` with stable material IDs,
-  triangle proxy geometry, and explicit flags including
-  `MEL_ACOUSTIC_SCENE_FLAG_OPEN_GROUND_ONLY`.
-
-A future Steam Audio backend owns HRTF, reflections, occlusion and portals for
-`dry_mono`, then sums `stereo_2d` once; Echeia's default spatializer is not
-applied to the same sources.
-
-**Current status: the Steam Audio SDK is not present in this repository or
-build environment, and the phonon backend is not implemented or validated.**
-`mel_steam_available()` returns `0`, `mel_steam_create()` returns `NULL`
-with an explanatory error, and `mel_steam_process()` returns
-`MEL_ERR_UNSUPPORTED`. The acoustic contract compiles and is tested without
-the SDK. `MEL_ENABLE_STEAM_AUDIO=ON` requires `MEL_STEAM_AUDIO_DIR` with
-`phonon.h`; even when headers are found, real processing remains explicitly
-pending. The `OPEN_GROUND_ONLY` flag documents that a scene's geometry is
-insufficient for occlusion, reflections, and portals until real proxy geometry
-is authored.
-
-## Baked/FLAC and low-tier path
-
-`mel_bake` renders the deterministic demo score offline to stereo WAV
-(16-bit PCM by default, `--float` for 32-bit float):
+Core-only build without any optional module:
 
 ```sh
-mel_bake --out baked.wav --rate 48000 --seconds 12 --seed 1
-flac --best --keep-foreign-metadata baked.wav   # optional external codec
+cmake -S . -B build-core -DMEL_ENABLE_SCORE=OFF -DMEL_ENABLE_EFFECTS=OFF
+cmake --build build-core
+ctest --test-dir build-core --output-on-failure
 ```
 
-Melos deliberately has no built-in FLAC/MP3/Opus decoder dependency. A host or
-asset pipeline can decode baked FLAC/WAV assets outside the render thread into
-immutable float buffers and register them as `MEL_PATCH_SAMPLE` patches. A
-low-tier/baked preset can play those samples with score/effects, or skip
-synthesis-heavy patches entirely; procedural synthesis is not mandatory for
-baked content. The provided tool writes deterministic WAV using the core
-runtime itself; converting to FLAC is an external build step.
+Common CMake options:
 
-## Build and test
+- `BUILD_SHARED_LIBS=ON` builds shared libraries instead of static archives.
+- `MEL_ENABLE_SCORE`, `MEL_ENABLE_EFFECTS` select optional modules (default
+  `ON`).
+- `MEL_BUILD_EXAMPLES`, `MEL_BUILD_TESTS` select examples/tests (default `ON`
+  for a top-level project).
+- `MEL_BUILD_TOOLS=ON` builds the optional `mel_bake` and `mel_bench` offline
+  tools; it requires both score and effects (default `OFF`).
+- `MEL_ENABLE_ECHEIA=ON -DMEL_ECHEIA_DIR=/path/to/echeia` builds the optional
+  adapter and requires a valid Echeia checkout (default `OFF`).
+- `MEL_MAX_VOICES`, `MEL_MAX_PATCHES`, `MEL_MAX_SAMPLES`, `MEL_MAX_PARTIALS`,
+  `MEL_MAX_STEPS`, `MEL_MAX_TRACKS`, `MEL_GENERATOR_STATE_SIZE`,
+  `MEL_EVENT_QUEUE_CAPACITY`, `MEL_PENDING_EVENTS`, `MEL_DRAIN_BUDGET`,
+  `MEL_SAMPLE_RATE_MIN`, `MEL_SAMPLE_RATE_MAX`, and
+  `MEL_DEFAULT_BLOCK_FRAMES` override compile-time capacities. Overrides
+  change the ABI; library and consumers must use matching definitions. The
+  exported CMake targets and `melos.pc` carry the definitions automatically,
+  and `mel_get_limits()` reports the linked build's values.
 
-CMake (C11 core, tools, tests):
+Installation contains only headers, libraries, man pages, docs (`LICENSE`,
+`README.md`, `CHANGELOG.md`, `docs/VALIDATION.md`, `docs/STABILITY.md`),
+example sources, and (when built) the optional `mel_bake` and `mel_bench`
+executables for components that were actually built. It also installs a
+relocatable CMake package (`melosConfig.cmake`, targets in the `mel::`
+namespace), `melos.pc`, and `mel_echeia.pc` only when the Echeia adapter is
+built. `melos.pc` has no Echeia dependency; request Echeia explicitly through
+the `echeia` component or the `mel_echeia` pkg-config module.
+
+### Consuming the installed package
+
+CMake:
+
+```cmake
+find_package(melos 1.0 CONFIG REQUIRED COMPONENTS core)
+target_link_libraries(app PRIVATE mel::melos)
+
+# Optional modules when enabled in the installed package:
+# find_package(melos 1.0 CONFIG REQUIRED COMPONENTS core score effects)
+# target_link_libraries(app PRIVATE mel::mel_score mel::mel_effects)
+
+# Optional Echeia adapter (also needs Echeia on CMAKE_PREFIX_PATH):
+# find_package(melos 1.0 CONFIG REQUIRED COMPONENTS core echeia)
+# target_link_libraries(app PRIVATE mel::mel_echeia)
+```
+
+pkg-config:
 
 ```sh
-cmake -S . -B build
-cmake --build build
-ctest --test-dir build --output-on-failure
+cc app.c $(pkg-config --cflags --libs melos)
+
+# Link a static installation (adds Libs.private from melos.pc and modules):
+cc app.c $(pkg-config --cflags --static --libs melos)
+
+# Optional Echeia adapter (mel_echeia.pc Requires: melos echeia):
+cc app.c $(pkg-config --cflags --libs mel_echeia)
 ```
 
-Zig 0.17+ (static C library, Zig binding, C tests, module contract tests):
+For static installations pass `--static` to `pkg-config --libs`; shared
+installations link with the normal flags. When linking from a shell outside
+the installed prefix, an executable may need an rpath or loader path for the
+shared library directory, exactly as with any C library.
+
+### Zig
+
+Zig 0.17.1+ builds static C libraries, headers, man pages, docs, examples, and
+Zig bindings:
 
 ```sh
 zig build test
 zig build
+zig build -Dscore=false -Deffects=false   # core-only
+zig build -Dtools=true                    # optional mel_bake and mel_bench tools
 ```
 
-The Zig binding is `bindings/mel.zig`; the module name is `melos`.
+The Zig modules are `melos`, with optional `melos_score` and `melos_effects`;
+the Echeia adapter is currently built through CMake.
 
-## CPU budgets and validation status
+Zig builds are intentionally narrower than CMake: they produce static C
+libraries and Zig bindings with default compile-time capacities only, do not
+install pkg-config or CMake package metadata, expose no capacity-override
+build options, and do not have a Zig equivalent of the linker-wrapped
+`test_no_alloc` test. Use CMake for shared libraries, capacity overrides,
+Echeia, and installed package metadata.
 
-- Core render work is bounded by `max_voices` (<= 64), fixed partials (<= 4),
-  bounded queue/pending tables, and one effects pass per frame. No per-frame
-  allocations or unbounded loops are performed.
-- Automated tests cover determinism across block partitions, rate stability at
-  8 kHz/48 kHz/192 kHz, event queue/pending limits, priority stealing, pause/
-  reset lifecycles, split buses, custom generators, score patterns/callbacks,
-  limits validation, and no allocation in the render path.
-- **Host CPU budget measurements and real 8 kHz hardware validation are still
-  pending.** The core is rate-configurable down to 8000 Hz and tested at 8000
-  Hz synthetically, but no physical 8 kHz device/backend has been exercised.
-  Do not treat synthetic unit coverage as a hardware latency/CPU guarantee.
-  Measure on target hardware with a fixed-block offline or device loop before
-  selecting production voice/effects budgets.
+## Tools and codecs
+
+`mel_bake` is an optional offline renderer that writes deterministic stereo
+WAV (16-bit PCM by default, 32-bit float with `--float`). Build it explicitly
+with CMake `-DMEL_BUILD_TOOLS=ON` or Zig `-Dtools=true`:
+
+```sh
+mel_bake --out baked.wav --rate 48000 --seconds 12 --seed 1
+```
+
+`mel_bench` measures offline CPU cost for a fixed block/voice/effects budget
+and can enforce a budget threshold (`--max-cpu-percent`):
+
+```sh
+mel_bench --rate 48000 --block 64 --seconds 2 --voices 32
+mel_bench --rate 8000 --block 64 --seconds 2 --voices 32 --max-cpu-percent 25
+```
+
+Reference-host measurements (Ryzen 9 6900HX, Release build, 32 max-partial
+modal voices, 64-frame blocks: ~7.6% CPU core-only and ~7.8% CPU with active
+effects at 48 kHz) and the host validation checklist are in
+[`docs/VALIDATION.md`](docs/VALIDATION.md). These are host-specific reference
+numbers, not portable guarantees.
+
+Melos has no built-in FLAC/MP3/Opus codec. External tools may compress WAV
+output, and hosts may decode assets outside the render thread into immutable
+float buffers registered as sample patches. The bake and benchmark tools are
+optional consumers of the library, not part of the core API; `mel_bench` also
+links the optional effects module.
+
+## Real-time contract
+
+- `mel_runtime_create()` and module setup/configuration may allocate on the
+  owner thread.
+- During `mel_runtime_render()` and `mel_runtime_render_buses()` there is no
+  heap allocation, lock acquisition, file I/O, logging, JIT, or unbounded work.
+- One producer posts events through a bounded queue; continuous controls are
+  atomic targets smoothed on the render thread. Diagnostics are published as
+  atomic snapshots after each rendered block, including zero-frame drains.
+- A zero-frame render drains queued events without advancing rendered frames or
+  score time. Future/past timestamps, pause/resume, and reset semantics are
+  documented in `mel(3)`.
+- Voice stealing is deterministic: priority first, then oldest serial.
+- The same inputs produce the same output regardless of block partitioning.
+
+## Validation, performance, and stability
+
+Automated coverage includes core configuration boundaries and errors, typed
+patch/event validation, sanitization, master-gain/control behavior, priorities,
+timing/pending queues, pause/reset and stale-event handling, custom generators,
+sample playback, split buses, rate stability at 8 kHz/48 kHz/192 kHz,
+deterministic block partitioning, score/effects behavior, limits overrides,
+no-allocation render checks, documentation/manpage checks, install-consumer
+smoke tests, and optional Echeia adapter tests when an Echeia checkout is
+supplied. CI covers Linux GCC strict, macOS Clang strict, Clang ASan+UBSan,
+Zig 0.17.1, and Windows MSVC builds; see
+[Validation and performance](docs/VALIDATION.md) for the full matrix and
+reference-host `mel_bench` results.
+
+Melos itself has no audio backend and makes no physical-device claim. Physical
+device/low-rate latency and xrun validation belongs to the host backend and
+should follow the checklist in `docs/VALIDATION.md`; measure CPU budgets on
+target hardware before choosing production voice/effects settings.
+
+API/ABI compatibility, the released 1.0/ABI 3 stability baseline,
+capacity-override rules, and the deprecation/experimental policy are in
+[`docs/STABILITY.md`](docs/STABILITY.md).
 
 ## License
 

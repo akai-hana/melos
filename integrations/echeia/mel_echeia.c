@@ -13,16 +13,31 @@ static void copy_string(char *dst, size_t cap, const char *src) {
     dst[i] = '\0';
 }
 
-static void set_error(mel_echeia_adapter *adapter, const char *text) {
-    if (!adapter || !text) return;
+static int set_error(mel_echeia_adapter *adapter, const char *text) {
+    if (!adapter || !text) return 0;
+    /* State machine: 0 = healthy, 1 = publishing error text, 2 = latched.
+     * The CAS guarantees one writer owns adapter->error until it is fully
+     * copied and published with the release store to state 2. */
+    int expected = 0;
+    if (!atomic_compare_exchange_strong_explicit(
+            &adapter->failed, &expected, 1, memory_order_acq_rel,
+            memory_order_acquire)) {
+        return 0;
+    }
     copy_string(adapter->error, sizeof(adapter->error), text);
-    adapter->failed = 1;
+    atomic_store_explicit(&adapter->failed, 2, memory_order_release);
+    return 1;
 }
 
 static void report_init_error(mel_echeia_adapter *adapter, char *err,
                               size_t err_cap, const char *text) {
-    set_error(adapter, text);
-    if (err && err_cap) copy_string(err, err_cap, adapter->error);
+    const int published = set_error(adapter, text);
+    if (err && err_cap) {
+        const int state = atomic_load_explicit(&adapter->failed,
+                                               memory_order_acquire);
+        copy_string(err, err_cap,
+                    published || state == 2 ? adapter->error : text);
+    }
 }
 
 void mel_echeia_config_default(mel_echeia_config *config) {
@@ -32,19 +47,20 @@ void mel_echeia_config_default(mel_echeia_config *config) {
     config->max_block_frames = 256u;
     config->preferred_block_frames = 64u;
     mel_runtime_config_default(&config->runtime);
+    config->runtime.sample_rate = 0u;
 }
 
-static int adapter_init(void *state, const ech_renderer_init *cfg,
+static int adapter_init(void **state, const ech_renderer_init *cfg,
                         ech_renderer_info *info, char *err,
                         size_t err_cap) {
-    mel_echeia_adapter *adapter = (mel_echeia_adapter *)state;
+    mel_echeia_adapter *adapter =
+        (state && *state) ? (mel_echeia_adapter *)*state : NULL;
     if (!adapter || !cfg || !info) return -1;
-    adapter->runtime = NULL;
+    atomic_store_explicit(&adapter->runtime, NULL, memory_order_release);
     adapter->initialized = 0;
     adapter->shutdown_done = 0;
     adapter->error[0] = '\0';
-    if (adapter->config.runtime.sample_rate == 0)
-        adapter->config.runtime.sample_rate = cfg->sample_rate;
+    atomic_store_explicit(&adapter->failed, 0, memory_order_release);
     if (cfg->abi_version != ECH_RENDERER_ABI_VERSION) {
         report_init_error(adapter, err, err_cap,
                           "unsupported Echeia renderer ABI");
@@ -63,22 +79,30 @@ static int adapter_init(void *state, const ech_renderer_init *cfg,
         return -1;
     }
 
+    mel_runtime_config runtime_config = adapter->config.runtime;
+    if (runtime_config.sample_rate == 0u) {
+        runtime_config.sample_rate = cfg->sample_rate;
+    } else if (runtime_config.sample_rate != cfg->sample_rate) {
+        report_init_error(adapter, err, err_cap,
+                          "Melos runtime sample rate must match Echeia");
+        return -1;
+    }
+
     char create_err[128];
     create_err[0] = '\0';
-    mel_runtime *runtime = mel_runtime_create(
-        &adapter->config.runtime, cfg->sample_rate, create_err,
-        sizeof(create_err));
+    mel_runtime *runtime = mel_runtime_create(&runtime_config, create_err,
+                                              sizeof(create_err));
     if (!runtime) {
         report_init_error(adapter, err, err_cap,
                           create_err[0] ? create_err
                                         : "failed to create Melos runtime");
         return -1;
     }
-    adapter->runtime = runtime;
     if (adapter->config.configure) {
         if (adapter->config.configure(adapter->config.user, runtime) != 0) {
+            if (adapter->config.teardown)
+                adapter->config.teardown(adapter->config.user, runtime);
             mel_runtime_destroy(runtime);
-            adapter->runtime = NULL;
             report_init_error(adapter, err, err_cap,
                               "Melos configuration callback failed");
             return -1;
@@ -86,24 +110,28 @@ static int adapter_init(void *state, const ech_renderer_init *cfg,
     }
     info->max_block_frames = adapter->config.max_block_frames;
     info->preferred_block_frames = adapter->config.preferred_block_frames;
+    info->format = ECH_RENDER_FORMAT_F32_INTERLEAVED;
+    info->channels = 2u;
     info->caps = 0u;
+    atomic_store_explicit(&adapter->runtime, runtime, memory_order_release);
     adapter->initialized = 1;
-    adapter->failed = 0;
-    adapter->error[0] = '\0';
     return 0;
 }
 
 static void adapter_fail(mel_echeia_adapter *adapter, const char *text) {
     if (!adapter) return;
-    adapter->failed = 1;
-    copy_string(adapter->error, sizeof(adapter->error), text);
+    set_error(adapter, text);
 }
 
 static int adapter_process(void *state, const ech_render_block *block) {
     mel_echeia_adapter *adapter = (mel_echeia_adapter *)state;
-    if (!adapter || !adapter->runtime) return -1;
-    if (adapter->failed) return -1;
-    if (!block || (block->frames > 0 && !block->out)) {
+    if (!adapter) return -1;
+    if (atomic_load_explicit(&adapter->failed, memory_order_acquire)) return -1;
+    mel_runtime *runtime = atomic_load_explicit(&adapter->runtime,
+                                                memory_order_acquire);
+    if (!runtime) return -1;
+    if (!block || (block->frames > 0 && !block->out) ||
+        (block->event_count > 0 && !block->events)) {
         adapter_fail(adapter, "invalid Echeia render block");
         return -1;
     }
@@ -117,13 +145,14 @@ static int adapter_process(void *state, const ech_render_block *block) {
         if (event.timestamp_ns == 0) event.timestamp_ns = incoming->timestamp_ns;
         /* Ring-full is a bounded drop handled inside Melos; malformed events
          * are ignored rather than faulting the audio thread. */
-        (void)mel_runtime_post_event(adapter->runtime, &event);
+        (void)mel_runtime_post_event(runtime, &event);
     }
 
-    int rc = mel_runtime_render(
-        adapter->runtime, block->frames > 0 ? block->out : NULL,
-        block->frames, block->frame_index, block->anchor_ns,
-        block->master_gain);
+    /* Echeia's legacy block->master_gain is intentionally ignored so master
+     * gain has one authoritative path: MEL_CONTROL_MASTER_GAIN. */
+    int rc = mel_runtime_render(runtime, block->frames > 0 ? block->out : NULL,
+                                block->frames, block->frame_index,
+                                block->anchor_ns);
     if (rc != MEL_OK) {
         adapter_fail(adapter, "Melos render failed");
         return -1;
@@ -134,9 +163,13 @@ static int adapter_process(void *state, const ech_render_block *block) {
 static void adapter_shutdown(void *state) {
     mel_echeia_adapter *adapter = (mel_echeia_adapter *)state;
     if (!adapter || adapter->shutdown_done) return;
-    if (adapter->runtime) {
-        mel_runtime_destroy(adapter->runtime);
-        adapter->runtime = NULL;
+    mel_runtime *runtime = atomic_load_explicit(&adapter->runtime,
+                                                memory_order_acquire);
+    if (runtime) {
+        if (adapter->config.teardown)
+            adapter->config.teardown(adapter->config.user, runtime);
+        mel_runtime_destroy(runtime);
+        atomic_store_explicit(&adapter->runtime, NULL, memory_order_release);
     }
     adapter->initialized = 0;
     adapter->shutdown_done = 1;
@@ -156,8 +189,10 @@ ech_renderer mel_echeia_renderer(mel_echeia_adapter *adapter) {
 }
 
 mel_runtime *mel_echeia_runtime(mel_echeia_adapter *adapter) {
-    if (!adapter || adapter->failed) return NULL;
-    return adapter->runtime;
+    if (!adapter) return NULL;
+    if (atomic_load_explicit(&adapter->failed, memory_order_acquire))
+        return NULL;
+    return atomic_load_explicit(&adapter->runtime, memory_order_acquire);
 }
 
 int mel_echeia_send(struct ech *engine, const mel_event *event) {
@@ -167,6 +202,8 @@ int mel_echeia_send(struct ech *engine, const mel_event *event) {
 }
 
 const char *mel_echeia_error(const mel_echeia_adapter *adapter) {
-    if (!adapter || !adapter->failed) return NULL;
+    if (!adapter) return NULL;
+    if (atomic_load_explicit(&adapter->failed, memory_order_acquire) != 2)
+        return NULL;
     return adapter->error;
 }

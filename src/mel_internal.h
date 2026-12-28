@@ -8,23 +8,42 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* Internal cross-module helpers must remain linkable when the core and
+ * optional modules are built as separate shared libraries. They are not part
+ * of the public API or installed headers. */
+#if defined(_WIN32) || defined(__CYGWIN__)
+#  if defined(MEL_CORE_BUILDING_SHARED)
+#    define MEL_INTERNAL_API __declspec(dllexport)
+#  elif defined(MEL_USING_SHARED)
+#    define MEL_INTERNAL_API __declspec(dllimport)
+#  else
+#    define MEL_INTERNAL_API
+#  endif
+#elif defined(MEL_CORE_BUILDING_SHARED) && (defined(__GNUC__) || defined(__clang__))
+#  define MEL_INTERNAL_API __attribute__((visibility("default")))
+#else
+#  define MEL_INTERNAL_API
+#endif
+
 #define MEL_PATCH_SLOTS MEL_MAX_PATCHES
 #define MEL_SAMPLE_SLOTS MEL_MAX_SAMPLES
-#define MEL_LAYER_SLOTS MEL_MAX_LAYERS
+#define MEL_QUEUE_MASK (MEL_EVENT_QUEUE_CAPACITY - 1u)
+#define MEL_DENORMAL_FLOOR 1.0e-30f
+#define MEL_PRIORITY_HIGH_BOOST 10000
 
 _Static_assert(MEL_EVENT_QUEUE_CAPACITY >= 2u &&
                (MEL_EVENT_QUEUE_CAPACITY & (MEL_EVENT_QUEUE_CAPACITY - 1u)) == 0u,
                "MEL_EVENT_QUEUE_CAPACITY must be a power of two");
 _Static_assert(MEL_MAX_VOICES > 0u, "MEL_MAX_VOICES must be positive");
+_Static_assert(MEL_MAX_PATCHES > 0u, "MEL_MAX_PATCHES must be positive");
+_Static_assert(MEL_MAX_SAMPLES > 0u, "MEL_MAX_SAMPLES must be positive");
 _Static_assert(MEL_MAX_PARTIALS > 0u, "MEL_MAX_PARTIALS must be positive");
 _Static_assert(MEL_MAX_STEPS <= 32u, "MEL_MAX_STEPS cannot exceed 32");
-_Static_assert(MEL_MAX_EVENT_PARAMS >= 3u,
-               "MEL_MAX_EVENT_PARAMS must be at least 3");
-#define MEL_DELAY_MAX_SAMPLES 192001u
-#define MEL_CHORUS_MAX_SAMPLES 4096u
-#define MEL_EVENT_MASK (MEL_EVENT_QUEUE_CAPACITY - 1u)
-#define MEL_DENORMAL_FLOOR 1.0e-30f
-#define MEL_PRIORITY_MUSIC (-1000)
+_Static_assert(MEL_PENDING_EVENTS > 0u, "MEL_PENDING_EVENTS must be positive");
+_Static_assert(MEL_GENERATOR_STATE_SIZE > 0u,
+               "MEL_GENERATOR_STATE_SIZE must be positive");
+_Static_assert(MEL_BUS_COUNT > 0u, "MEL_BUS_COUNT must be positive");
+_Static_assert(MEL_CONTROL_COUNT > 1u, "MEL_CONTROL_COUNT must include master gain");
 
 typedef struct mel_queued_event {
     mel_event event;
@@ -39,17 +58,18 @@ typedef struct mel_pending_event {
 
 typedef struct mel_voice {
     int active;
-    int music;
     int spatial;
     uint32_t patch_id;
     uint32_t kind;
+    uint32_t bus;
     uint32_t flags;
-    uint32_t sample_id;
-    const mel_sample *sample;
     uint32_t seed;
     uint32_t rng;
     uint32_t serial;
     int32_t priority;
+    uint32_t partial_count;
+    uint32_t sample_id;
+    const mel_sample *sample;
     float age_s;
     float duration_s;
     float attack_s;
@@ -57,6 +77,9 @@ typedef struct mel_voice {
     float velocity;
     float brightness;
     float decay;
+    float stretch;
+    float sweep;
+    float shimmer;
     float ratio;
     float index;
     float base_freq;
@@ -74,65 +97,57 @@ typedef struct mel_voice {
     float generator_state[MEL_GENERATOR_STATE_SIZE];
 } mel_voice;
 
-typedef struct mel_layer_slot {
-    uint32_t patch_id;
-    uint32_t role;
-    uint32_t step_mask;
-    uint32_t steps;
-    float gain;
-    float base_freq;
-    float min_energy;
-    uint32_t pattern_b_mask;
-    uint32_t pattern_b_every_bars;
-} mel_layer_slot;
+typedef struct mel_render_ctx {
+    int split;
+    float *dry_mono;
+    uint32_t max_sources;
+    mel_source_block *source_info;
+    uint32_t frames;
+    uint32_t next_slot;
+} mel_render_ctx;
+
+typedef void (*mel_frame_hook_fn)(void *user, mel_runtime *runtime,
+                                  mel_render_ctx *ctx, uint64_t abs_frame,
+                                  float dt, int paused);
+typedef void (*mel_reset_hook_fn)(void *user, mel_runtime *runtime);
+typedef void (*mel_free_hook_fn)(void *user);
+
+typedef struct mel_voice_diag {
+    _Atomic uint32_t sequence;
+    _Atomic uint32_t active;
+    _Atomic uint32_t patch_id;
+    _Atomic uint32_t bus;
+    _Atomic uint32_t flags;
+    _Atomic uint32_t block_source;
+    _Atomic int32_t priority;
+    _Atomic uint32_t level_bits;
+    _Atomic uint32_t position_bits[3];
+} mel_voice_diag;
 
 struct mel_runtime {
     uint32_t max_voices;
-    uint32_t max_music_voices;
     uint32_t sample_rate;
     uint32_t seed;
-    uint32_t local_generation;
-    uint32_t local_epoch;
     float master_gain;
     float control_smoothing_s;
-    mel_step_callback step_callback;
-    void *step_user;
 
     mel_patch patches[MEL_PATCH_SLOTS];
     uint32_t patch_count;
     mel_sample samples[MEL_SAMPLE_SLOTS];
     uint32_t sample_count;
-    mel_layer_slot layers[MEL_LAYER_SLOTS];
-    uint32_t layer_count;
-    float bpm;
-    uint32_t beats_per_bar;
-    uint32_t steps_per_beat;
-    double step_frames;
-    uint32_t next_step;
-    double score_frames;
-    int score_started;
 
-    mel_effects_config fx;
-    int fx_configured;
-    float *delay_l;
-    float *delay_r;
-    uint32_t delay_cap;
-    uint32_t delay_pos;
-    float *chorus_l;
-    float *chorus_r;
-    uint32_t chorus_cap;
-    uint32_t chorus_pos;
-    float chorus_phase;
-    float duck_amount;
-    float duck_release_s;
-    uint32_t duck_seq_local;
-    float drive;
-    float comp_env;
-    float master_smooth;
+    mel_frame_hook_fn frame_hook;
+    mel_reset_hook_fn reset_hook;
+    mel_free_hook_fn hook_free;
+    void *hook_user;
+
+    mel_post_process_fn post_fn;
+    void *post_user;
 
     mel_voice voices[MEL_MAX_VOICES];
     uint32_t next_serial;
     _Atomic uint32_t active_voice_count;
+    mel_voice_diag diag[MEL_MAX_VOICES];
 
     _Atomic uint32_t event_tail;
     _Atomic uint32_t event_head;
@@ -144,35 +159,28 @@ struct mel_runtime {
     _Atomic uint32_t control_bits[MEL_CONTROL_COUNT];
     float controls[MEL_CONTROL_COUNT];
     float control_target[MEL_CONTROL_COUNT];
-    _Atomic int paused;
+    float master_smooth;
+    _Atomic uint32_t pause_state;
     _Atomic uint32_t generation;
     _Atomic uint32_t reset_seed;
-    _Atomic uint32_t epoch;
-    _Atomic uint32_t duck_request_depth;
-    _Atomic uint32_t duck_request_release;
-    _Atomic uint32_t duck_seq;
+    uint32_t local_generation;
+    uint32_t local_epoch;
 
     _Atomic uint64_t dropped_events;
     _Atomic uint64_t rendered_frames;
-    _Atomic uint64_t score_step;
+    _Atomic uint64_t score_steps;
     _Atomic uint64_t dropped_voices;
     _Atomic uint32_t dropped_future_events;
 };
 
 static inline uint32_t mel_float_bits(float value) {
-    union {
-        float f;
-        uint32_t u;
-    } v;
+    union { float f; uint32_t u; } v;
     v.f = value;
     return v.u;
 }
 
 static inline float mel_bits_float(uint32_t bits) {
-    union {
-        float f;
-        uint32_t u;
-    } v;
+    union { float f; uint32_t u; } v;
     v.u = bits;
     return v.f;
 }
@@ -186,6 +194,11 @@ static inline float mel_sanitize(float value) {
     if (value > 3.402823466e+38f || value < -3.402823466e+38f) return 0.0f;
     if (value > -MEL_DENORMAL_FLOOR && value < MEL_DENORMAL_FLOOR) return 0.0f;
     return value;
+}
+
+static inline int mel_isfinite(float value) {
+    return !(value != value) && value <= 3.402823466e+38f &&
+           value >= -3.402823466e+38f;
 }
 
 static inline float mel_rand(uint32_t *state) {
@@ -207,8 +220,58 @@ static inline uint32_t mel_hash_u32(uint32_t x) {
     return x ? x : 1u;
 }
 
+/* Packed pause/epoch publication: bit 0 is paused, upper bits are epoch. */
+static inline uint32_t mel_pause_pack(uint32_t epoch, int paused) {
+    return (epoch << 1) | (paused ? 1u : 0u);
+}
+
+static inline uint32_t mel_pause_epoch(uint32_t state) {
+    return state >> 1;
+}
+
+static inline int mel_pause_is_paused(uint32_t state) {
+    return (int)(state & 1u);
+}
+
+/* Shared internal helpers. */
+float mel_sanitize_control_value(uint32_t control, float value);
+float mel_event_decay_scale(const mel_event *event);
+float mel_event_gain_scale(const mel_event *event);
+int mel_internal_validate_event(const mel_event *event);
+mel_patch *mel_find_patch(mel_runtime *runtime, uint32_t id);
+MEL_INTERNAL_API const mel_patch *mel_find_patch_const(const mel_runtime *runtime, uint32_t id);
+const mel_sample *mel_find_sample(const mel_runtime *runtime, uint32_t id);
+
+int mel_internal_post_event(mel_runtime *runtime, const mel_event *event);
+void mel_internal_drain_queue(mel_runtime *runtime, uint64_t frame_index,
+                              uint64_t anchor_ns, uint32_t frames, int paused);
+void mel_internal_pending_clear(mel_runtime *runtime);
+void mel_internal_apply_pending(mel_runtime *runtime, uint64_t abs_frame,
+                                mel_render_ctx *ctx);
+
+void mel_internal_clear_voices(mel_runtime *runtime);
+uint32_t mel_internal_count_active(const mel_runtime *runtime);
+int mel_internal_prepare_spatial_slots(mel_runtime *runtime,
+                                       mel_render_ctx *ctx);
+int mel_internal_start_voice(mel_runtime *runtime, const mel_patch *patch,
+                             const mel_event *event, mel_render_ctx *ctx);
+MEL_INTERNAL_API int mel_internal_trigger_event(mel_runtime *runtime,
+                                                mel_render_ctx *ctx,
+                                                const mel_event *event);
+void mel_internal_publish_diagnostics(mel_runtime *runtime);
+void mel_internal_init_diagnostics(mel_runtime *runtime);
+
 void mel_voice_sample(mel_voice *voice, const mel_sample *sample,
-                        uint32_t sample_rate, float dt, float *out_l,
-                        float *out_r);
+                      uint32_t sample_rate, float dt, float *out_l,
+                      float *out_r);
+
+int mel_internal_render(mel_runtime *runtime, float *stereo_out,
+                        float *dry_mono, uint32_t max_sources,
+                        mel_source_block *source_info, uint32_t frames,
+                        uint64_t frame_index, uint64_t anchor_ns, int split);
+MEL_INTERNAL_API void mel_internal_set_render_hook(
+    mel_runtime *runtime, mel_frame_hook_fn frame, mel_reset_hook_fn reset,
+    mel_free_hook_fn free_fn, void *user);
+MEL_INTERNAL_API void mel_internal_note_score_step(mel_runtime *runtime);
 
 #endif

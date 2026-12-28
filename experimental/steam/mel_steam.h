@@ -1,21 +1,19 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 /*
- * Optional Steam Audio acoustic post-module contract.
+ * EXPERIMENTAL / UNIMPLEMENTED - NOT BUILT OR INSTALLED.
  *
- * Melos splits rendering into two caller-owned buffers:
- *   - stereo_2d: interleaved stereo for music, UI, and non-spatial sources.
- *   - dry_mono:  planar dry mono for SPATIAL voices only (mel_source_block
- *                describes each slot).
+ * This Steam Audio acoustic post-module contract is retained only as a design
+ * sketch under experimental/. It is not part of any released Melos version, is
+ * not compiled by default or optional CMake/Zig targets, and must not be
+ * advertised as a working integration. No Steam Audio SDK-backed implementation
+ * exists here. The adjacent mel_steam.c file supplies only stub definitions
+ * for this sketch; they are never built or installed and always report
+ * unavailability or unsupported behavior.
  *
- * This module, when backed by Steam Audio, owns HRTF, attenuation,
- * reflections, and occlusion for dry_mono, then mixes the resulting stereo
- * with stereo_2d exactly once. The core never includes Steam Audio headers and
- * never applies a second pan/spatializer to these buffers.
- *
- * This checkout does not contain the Steam Audio SDK. The contract types and
- * compile-time option exist, and mel_steam_available() honestly reports 0;
- * create() returns NULL with MEL_ERR_UNSUPPORTED semantics. Real SDK-backed
- * processing and hardware validation remain pending.
+ * The intended split-output input is mel_runtime_render_buses(): stereo_2d
+ * carries non-spatial audio and dry_mono carries planar dry mono for SPATIAL
+ * voices. A future backend would spatialize dry_mono and mix once with
+ * stereo_2d. Do not install this header or rely on these symbols.
  */
 #ifndef MEL_STEAM_H
 #define MEL_STEAM_H
@@ -74,7 +72,7 @@ typedef struct mel_steam_config {
 typedef struct mel_steam_block {
     const float *stereo_2d;            /* interleaved stereo, frames * 2 */
     const float *dry_mono;             /* max_sources * frames, planar */
-    const mel_source_block *sources; /* max_sources entries */
+    const mel_source_block *sources;   /* max_sources entries */
     uint32_t source_count;             /* <= max_sources */
     uint32_t max_sources;
     uint32_t frames;
@@ -93,14 +91,14 @@ int mel_steam_available(void);
 /* Owner thread only. Returns NULL when the SDK backend is unavailable; err
  * receives a NUL-terminated reason when provided. */
 mel_steam_context *mel_steam_create(const mel_steam_config *config,
-                                        char *err, size_t err_cap);
+                                    char *err, size_t err_cap);
 void mel_steam_destroy(mel_steam_context *context);
 
 /* Render thread. No allocation, locks, I/O, or logging. Produces interleaved
  * stereo output from dry spatial sources plus the 2D bus. Returns MEL_OK or
  * a negative mel_result. */
 int mel_steam_process(mel_steam_context *context,
-                        const mel_steam_block *in, float *out_stereo);
+                      const mel_steam_block *in, float *out_stereo);
 
 #ifdef __cplusplus
 }

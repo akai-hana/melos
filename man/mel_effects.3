@@ -1,0 +1,90 @@
+.Dd December 28, 2026
+.Dt MEL_EFFECTS 3
+.Os Melos 1.0.0
+.Sh NAME
+.Nm mel_effects
+.Nd optional post-mix effects module for Melos
+.Sh SYNOPSIS
+.In mel_effects.h
+.Sh DESCRIPTION
+The effects module installs a neutral post-mix chain through the core
+post-process callback.
+It is entirely opt-in and its default configuration is bypassed.
+The core final sanitizer and limiter always remain authoritative after it.
+.Pp
+.Vt mel_effects_config
+contains
+.Va delay_time_s ,
+.Va delay_feedback ,
+.Va delay_mix ,
+.Va chorus_depth_s ,
+.Va chorus_mix ,
+.Va drive ,
+.Va compressor_threshold ,
+.Va compressor_ratio ,
+.Va duck_depth ,
+and
+.Va duck_release_s .
+.Fn mel_effects_config_default "config"
+fills neutral bypass defaults:
+delay time 0.18 seconds with feedback 0.25 and mix 0;
+chorus depth 0 and mix 0;
+drive 1;
+compressor threshold 0 and ratio 4;
+duck depth 0 and release 0.16 seconds.
+A null argument is ignored.
+.Pp
+.Fn mel_effects_create "sample_rate" "err" "err_cap"
+allocates a
+.Vt mel_effects
+object and preallocates its delay and chorus buffers.
+The sample rate must be in
+.Dv MEL_SAMPLE_RATE_MIN .. MEL_SAMPLE_RATE_MAX .
+On failure it returns
+.Dv NULL
+and writes
+.Dq mel: invalid config: sample_rate
+or
+.Dq mel: out of memory .
+.Fn mel_effects_destroy "effects"
+detaches if needed and frees the object.
+Destroy effects before the runtime they are attached to, or detach first.
+.Pp
+.Fn mel_effects_configure "effects" "config"
+validates, sanitizes, and clamps the configuration, resets internal buffers
+and envelopes, and replaces the active settings.
+Null arguments return
+.Dv MEL_ERR_INVALID .
+.Pp
+.Fn mel_effects_attach "effects" "runtime"
+requires a matching sample rate, installs the chain as the runtime's
+post-processor, and returns
+.Dv MEL_ERR_INVALID
+on null arguments or mismatched rates.
+It replaces any existing post-process callback.
+.Fn mel_effects_detach "effects"
+removes this module's callback only if it is still installed and is
+idempotent and null-safe.
+.Pp
+.Fn mel_effects_duck "effects" "depth" "seconds"
+is a producer-safe atomic duck request.
+Depth clamps to
+[0, 1];
+a non-zero duration clamps to
+(0, 5]
+seconds and zero uses the configured release.
+Non-finite values become zero.
+.Pp
+Processing order is chorus, delay, duck, drive, compressor, then
+sanitization.
+Chorus is bypassed when depth or mix is non-positive;
+delay when time or mix is non-positive;
+duck when depth is zero;
+drive when at most 1;
+and compressor when ratio is at most 1 or threshold is non-positive.
+All stages are real-time safe after creation and configuration.
+.Sh SEE ALSO
+.Xr mel 3 ,
+.Xr mel_score 3
+.Sh AUTHORS
+.An Melos contributors
