@@ -45,6 +45,7 @@ int main(void) {
     cfg.max_voices = 0;
     mel_runtime *rt = mel_runtime_create(&cfg, err, sizeof(err));
     CHECK(rt != NULL && mel_runtime_max_voices(rt) == MEL_MAX_VOICES);
+    mel_runtime_destroy(rt);
 
     mel_runtime_config_default(&cfg);
     cfg.sample_rate = MEL_SAMPLE_RATE_MIN;

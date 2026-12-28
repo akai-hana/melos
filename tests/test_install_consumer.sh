@@ -222,8 +222,10 @@ else
     fi
     PREFIX_ECH_DEP="$WORK/prefix-echeia-dep"
     PREFIX_ECH="$WORK/prefix-echeia"
+    # Do not force Melos's strict warning policy onto the third-party Echeia
+    # dependency; supported Echeia releases may emit compiler-specific warnings.
     cmake -S "$ECHEIA_DIR" -B "$WORK/build-echeia-dep" \
-        "$CMAKE_COMMON" "$CMAKE_STRICT_CFLAGS" \
+        "$CMAKE_COMMON" \
         -DCMAKE_INSTALL_PREFIX="$PREFIX_ECH_DEP" \
         -DBUILD_SHARED_LIBS=OFF \
         -DECHEIA_BUILD_TESTS=OFF -DECHEIA_BUILD_EXAMPLES=OFF \
@@ -231,8 +233,11 @@ else
     cmake --build "$WORK/build-echeia-dep" -j "$JOBS"
     cmake --install "$WORK/build-echeia-dep"
 
+    # The embedded Echeia dependency inherits global C flags, so keep this
+    # third-party build non-fatal while still building Melos itself cleanly.
     cmake -S "$ROOT" -B "$WORK/build-echeia-melos" \
-        "$CMAKE_COMMON" "$CMAKE_STRICT_CFLAGS" \
+        "$CMAKE_COMMON" \
+        "-DCMAKE_C_FLAGS=-Wall -Wextra -Wpedantic" \
         -DCMAKE_INSTALL_PREFIX="$PREFIX_ECH" \
         -DBUILD_SHARED_LIBS=OFF \
         -DMEL_ENABLE_SCORE=ON -DMEL_ENABLE_EFFECTS=ON \
