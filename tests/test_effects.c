@@ -1,26 +1,12 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "mel.h"
 #include "mel_effects.h"
+#include "test_gen_const.h"
+#include "test_helpers.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
-
-#define CHECK(cond) do { \
-    if (!(cond)) { \
-        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
-        return 1; \
-    } \
-} while (0)
-
-static void gen_const(void *user, float *state, float age_s, float dt,
-                      float sample_rate, float pitch, float velocity,
-                      float *out_l, float *out_r) {
-    (void)user; (void)state; (void)age_s; (void)dt; (void)sample_rate;
-    (void)pitch; (void)velocity;
-    *out_l = 1.0f;
-    *out_r = 1.0f;
-}
 
 static void gen_sine(void *user, float *state, float age_s, float dt,
                      float sample_rate, float pitch, float velocity,

@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: MPL-2.0
+# Shared build manifest read by CMakeLists.txt and build.zig.
+# Format: key path [path ...]
+core src/mel_util.c src/mel_runtime.c src/mel_events.c src/mel_voice.c src/mel_mix.c src/mel_synth.c
+score src/mel_score.c
+effects src/mel_effects.c
+echeia integrations/echeia/mel_echeia.c
+tool_bake tools/mel_bake.c
+tool_bench tools/mel_bench.c
+example_minimal examples/minimal_synth.c
+example_custom examples/custom_generator.c
+example_score_effects examples/score_effects.c
+example_echeia examples/echeia_adapter.c
+test_mel tests/test_mel.c tests/test_mel_common.c tests/test_mel_config.c tests/test_mel_events.c tests/test_mel_voices.c
+test_score tests/test_score.c
+test_effects tests/test_effects.c
+test_neutral_core tests/test_neutral_core.c
+test_limits_override tests/test_limits_override.c
+test_no_alloc tests/test_no_alloc.c
+test_mel_echeia tests/test_mel_echeia.c
+header_core include/mel.h
+header_score include/mel_score.h
+header_effects include/mel_effects.h
+header_echeia integrations/echeia/mel_echeia.h
+man_core man/mel.3
+man_score man/mel_score.3
+man_effects man/mel_effects.3
+man_echeia man/mel_echeia.3
+docs_main LICENSE README.md CHANGELOG.md
+docs_sub docs/VALIDATION.md docs/STABILITY.md
+examples_core examples/minimal_synth.c examples/custom_generator.c
+examples_score_effects examples/score_effects.c
+examples_echeia examples/echeia_adapter.c

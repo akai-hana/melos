@@ -2,16 +2,8 @@
 /* Runtime ownership, setup, registration, controls, lifecycle, diagnostics. */
 #include "mel_internal.h"
 
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-static void set_error(char *err, size_t err_cap, const char *message) {
-    if (err && err_cap) {
-        if (message) snprintf(err, err_cap, "%s", message);
-        else err[0] = '\0';
-    }
-}
 
 static void free_hook_state(mel_runtime *runtime) {
     if (runtime->hook_free) {
@@ -36,7 +28,7 @@ mel_runtime *mel_runtime_create(const mel_runtime_config *config, char *err,
                                                : MEL_DEFAULT_SAMPLE_RATE;
     if (sample_rate < MEL_SAMPLE_RATE_MIN ||
         sample_rate > MEL_SAMPLE_RATE_MAX) {
-        set_error(err, err_cap, "mel: invalid config: sample_rate");
+        mel_set_error(err, err_cap, "mel: invalid config: sample_rate");
         return NULL;
     }
 
@@ -46,25 +38,25 @@ mel_runtime *mel_runtime_create(const mel_runtime_config *config, char *err,
             ? MEL_MAX_VOICES : MEL_DEFAULT_MAX_VOICES;
     }
     if (max_voices > MEL_MAX_VOICES) {
-        set_error(err, err_cap, "mel: invalid config: max_voices");
+        mel_set_error(err, err_cap, "mel: invalid config: max_voices");
         return NULL;
     }
 
-    if (!mel_isfinite(config->master_gain) ||
-        config->master_gain < 0.0f || config->master_gain > 8.0f) {
-        set_error(err, err_cap, "mel: invalid config: master_gain");
+    if (!mel_in_range(config->master_gain, 0.0f, 8.0f)) {
+        mel_set_error(err, err_cap, "mel: invalid config: master_gain");
         return NULL;
     }
     float smoothing = config->control_smoothing_s;
     if (smoothing == 0.0f) smoothing = MEL_DEFAULT_CONTROL_SMOOTHING_S;
     if (!mel_isfinite(smoothing) || smoothing < 0.0f) {
-        set_error(err, err_cap, "mel: invalid config: control_smoothing_s");
+        mel_set_error(err, err_cap,
+                      "mel: invalid config: control_smoothing_s");
         return NULL;
     }
 
     mel_runtime *runtime = (mel_runtime *)calloc(1, sizeof(*runtime));
     if (!runtime) {
-        set_error(err, err_cap, "mel: out of memory");
+        mel_set_error(err, err_cap, "mel: out of memory");
         return NULL;
     }
     runtime->max_voices = max_voices;
@@ -143,11 +135,10 @@ int mel_runtime_register_sample(mel_runtime *runtime,
         clean.loop_start = 0;
         clean.loop_end = clean.frames;
     }
-    for (uint32_t i = 0; i < runtime->sample_count; ++i) {
-        if (runtime->samples[i].id == clean.id) {
-            runtime->samples[i] = clean;
-            return MEL_OK;
-        }
+    mel_sample *existing = mel_find_sample_mut(runtime, clean.id);
+    if (existing) {
+        *existing = clean;
+        return MEL_OK;
     }
     if (runtime->sample_count >= MEL_SAMPLE_SLOTS) return MEL_ERR_FULL;
     runtime->samples[runtime->sample_count++] = clean;
@@ -257,9 +248,8 @@ int mel_runtime_get_voice_info(const mel_runtime *runtime,
                                               memory_order_relaxed);
         info->bus = atomic_load_explicit(&diag->bus, memory_order_relaxed);
         info->flags = atomic_load_explicit(&diag->flags, memory_order_relaxed);
-        const uint32_t source = atomic_load_explicit(&diag->block_source,
-                                                     memory_order_relaxed);
-        info->block_source = source == UINT32_MAX ? UINT32_MAX : source;
+        info->block_source = atomic_load_explicit(&diag->block_source,
+                                                  memory_order_relaxed);
         info->priority = atomic_load_explicit(&diag->priority,
                                               memory_order_relaxed);
         info->level = mel_bits_float(atomic_load_explicit(

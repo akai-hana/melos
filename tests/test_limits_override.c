@@ -1,18 +1,12 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "mel.h"
+#include "test_helpers.h"
 #ifdef MEL_TEST_WITH_SCORE
 #include "mel_score.h"
 #endif
 
 #include <stdio.h>
 #include <string.h>
-
-#define CHECK(cond) do { \
-    if (!(cond)) { \
-        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
-        return 1; \
-    } \
-} while (0)
 
 int main(void) {
     mel_limits limits;

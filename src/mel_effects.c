@@ -4,21 +4,28 @@
 #include "mel_internal.h"
 
 #include <math.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#ifndef M_PI
-#define M_PI 3.14159265358979323846
-#endif
-
 #define MEL_CHORUS_MAX_SAMPLES 4096u
+
+#define MEL_DEFAULT_DELAY_TIME_S 0.18f
+#define MEL_DEFAULT_DELAY_FEEDBACK 0.25f
+#define MEL_DEFAULT_DELAY_MIX 0.0f
+#define MEL_DEFAULT_CHORUS_DEPTH_S 0.0f
+#define MEL_DEFAULT_CHORUS_MIX 0.0f
+#define MEL_DEFAULT_DRIVE 1.0f
+#define MEL_DEFAULT_COMPRESSOR_THRESHOLD 0.0f
+#define MEL_DEFAULT_COMPRESSOR_RATIO 4.0f
+#define MEL_DEFAULT_DUCK_DEPTH 0.0f
+#define MEL_DEFAULT_DUCK_RELEASE_S 0.16f
 
 struct mel_effects {
     uint32_t sample_rate;
     mel_runtime *runtime;
     int attached;
     mel_effects_config config;
+    float *stage_buffers;
     float *delay_l;
     float *delay_r;
     uint32_t delay_cap;
@@ -38,19 +45,24 @@ struct mel_effects {
     atomic_flag duck_writer_lock;
 };
 
+static size_t stage_buffer_floats(const mel_effects *effects) {
+    return ((size_t)effects->delay_cap * 2u +
+            (size_t)effects->chorus_cap * 2u);
+}
+
 void mel_effects_config_default(mel_effects_config *config) {
     if (!config) return;
     memset(config, 0, sizeof(*config));
-    config->delay_time_s = 0.18f;
-    config->delay_feedback = 0.25f;
-    config->delay_mix = 0.0f;
-    config->chorus_depth_s = 0.0f;
-    config->chorus_mix = 0.0f;
-    config->drive = 1.0f;
-    config->compressor_threshold = 0.0f;
-    config->compressor_ratio = 4.0f;
-    config->duck_depth = 0.0f;
-    config->duck_release_s = 0.16f;
+    config->delay_time_s = MEL_DEFAULT_DELAY_TIME_S;
+    config->delay_feedback = MEL_DEFAULT_DELAY_FEEDBACK;
+    config->delay_mix = MEL_DEFAULT_DELAY_MIX;
+    config->chorus_depth_s = MEL_DEFAULT_CHORUS_DEPTH_S;
+    config->chorus_mix = MEL_DEFAULT_CHORUS_MIX;
+    config->drive = MEL_DEFAULT_DRIVE;
+    config->compressor_threshold = MEL_DEFAULT_COMPRESSOR_THRESHOLD;
+    config->compressor_ratio = MEL_DEFAULT_COMPRESSOR_RATIO;
+    config->duck_depth = MEL_DEFAULT_DUCK_DEPTH;
+    config->duck_release_s = MEL_DEFAULT_DUCK_RELEASE_S;
 }
 
 mel_effects *mel_effects_create(uint32_t sample_rate, char *err,
@@ -58,13 +70,12 @@ mel_effects *mel_effects_create(uint32_t sample_rate, char *err,
     if (err && err_cap) err[0] = '\0';
     if (sample_rate < MEL_SAMPLE_RATE_MIN ||
         sample_rate > MEL_SAMPLE_RATE_MAX) {
-        if (err && err_cap)
-            snprintf(err, err_cap, "mel: invalid config: sample_rate");
+        mel_set_error(err, err_cap, "mel: invalid config: sample_rate");
         return NULL;
     }
     mel_effects *effects = (mel_effects *)calloc(1, sizeof(*effects));
     if (!effects) {
-        if (err && err_cap) snprintf(err, err_cap, "mel: out of memory");
+        mel_set_error(err, err_cap, "mel: out of memory");
         return NULL;
     }
     effects->sample_rate = sample_rate;
@@ -76,20 +87,17 @@ mel_effects *mel_effects_create(uint32_t sample_rate, char *err,
     if (chorus_cap < MEL_CHORUS_MAX_SAMPLES)
         chorus_cap = MEL_CHORUS_MAX_SAMPLES;
     effects->chorus_cap = chorus_cap;
-    effects->delay_l = (float *)calloc(effects->delay_cap, sizeof(float));
-    effects->delay_r = (float *)calloc(effects->delay_cap, sizeof(float));
-    effects->chorus_l = (float *)calloc(effects->chorus_cap, sizeof(float));
-    effects->chorus_r = (float *)calloc(effects->chorus_cap, sizeof(float));
-    if (!effects->delay_l || !effects->delay_r ||
-        !effects->chorus_l || !effects->chorus_r) {
-        free(effects->delay_l);
-        free(effects->delay_r);
-        free(effects->chorus_l);
-        free(effects->chorus_r);
+    effects->stage_buffers = (float *)calloc(stage_buffer_floats(effects),
+                                             sizeof(float));
+    if (!effects->stage_buffers) {
         free(effects);
-        if (err && err_cap) snprintf(err, err_cap, "mel: out of memory");
+        mel_set_error(err, err_cap, "mel: out of memory");
         return NULL;
     }
+    effects->delay_l = effects->stage_buffers;
+    effects->delay_r = effects->delay_l + effects->delay_cap;
+    effects->chorus_l = effects->delay_r + effects->delay_cap;
+    effects->chorus_r = effects->chorus_l + effects->chorus_cap;
     mel_effects_config_default(&effects->config);
     effects->duck_release_s = effects->config.duck_release_s;
     atomic_init(&effects->duck_request_depth, mel_float_bits(0.0f));
@@ -103,10 +111,7 @@ mel_effects *mel_effects_create(uint32_t sample_rate, char *err,
 void mel_effects_destroy(mel_effects *effects) {
     if (!effects) return;
     mel_effects_detach(effects);
-    free(effects->delay_l);
-    free(effects->delay_r);
-    free(effects->chorus_l);
-    free(effects->chorus_r);
+    free(effects->stage_buffers);
     free(effects);
 }
 
@@ -119,20 +124,29 @@ int mel_effects_configure(mel_effects *effects,
                           const mel_effects_config *config) {
     if (!effects || !config) return MEL_ERR_INVALID;
     mel_effects_config clean = *config;
-    clean.delay_time_s = sanitize_clamp(clean.delay_time_s, 0.18f, 0.0f, 1.0f);
-    clean.delay_feedback = sanitize_clamp(clean.delay_feedback, 0.25f, 0.0f,
+    clean.delay_time_s = sanitize_clamp(clean.delay_time_s,
+                                        MEL_DEFAULT_DELAY_TIME_S, 0.0f, 1.0f);
+    clean.delay_feedback = sanitize_clamp(clean.delay_feedback,
+                                          MEL_DEFAULT_DELAY_FEEDBACK, 0.0f,
                                           0.95f);
-    clean.delay_mix = sanitize_clamp(clean.delay_mix, 0.0f, 0.0f, 1.0f);
-    clean.chorus_depth_s = sanitize_clamp(clean.chorus_depth_s, 0.0f, 0.0f,
+    clean.delay_mix = sanitize_clamp(clean.delay_mix,
+                                     MEL_DEFAULT_DELAY_MIX, 0.0f, 1.0f);
+    clean.chorus_depth_s = sanitize_clamp(clean.chorus_depth_s,
+                                          MEL_DEFAULT_CHORUS_DEPTH_S, 0.0f,
                                           0.02f);
-    clean.chorus_mix = sanitize_clamp(clean.chorus_mix, 0.0f, 0.0f, 1.0f);
-    clean.drive = sanitize_clamp(clean.drive, 1.0f, 1.0f, 8.0f);
-    clean.compressor_threshold = sanitize_clamp(clean.compressor_threshold, 0.0f,
-                                                0.0f, 4.0f);
-    clean.compressor_ratio = sanitize_clamp(clean.compressor_ratio, 4.0f, 1.0f,
+    clean.chorus_mix = sanitize_clamp(clean.chorus_mix,
+                                      MEL_DEFAULT_CHORUS_MIX, 0.0f, 1.0f);
+    clean.drive = sanitize_clamp(clean.drive, MEL_DEFAULT_DRIVE, 1.0f, 8.0f);
+    clean.compressor_threshold = sanitize_clamp(
+        clean.compressor_threshold, MEL_DEFAULT_COMPRESSOR_THRESHOLD,
+        0.0f, 4.0f);
+    clean.compressor_ratio = sanitize_clamp(clean.compressor_ratio,
+                                            MEL_DEFAULT_COMPRESSOR_RATIO, 1.0f,
                                             20.0f);
-    clean.duck_depth = sanitize_clamp(clean.duck_depth, 0.0f, 0.0f, 1.0f);
-    clean.duck_release_s = sanitize_clamp(clean.duck_release_s, 0.16f, 0.005f,
+    clean.duck_depth = sanitize_clamp(clean.duck_depth,
+                                      MEL_DEFAULT_DUCK_DEPTH, 0.0f, 1.0f);
+    clean.duck_release_s = sanitize_clamp(clean.duck_release_s,
+                                          MEL_DEFAULT_DUCK_RELEASE_S, 0.005f,
                                           5.0f);
     effects->config = clean;
     effects->delay_pos = 0;
@@ -143,10 +157,8 @@ int mel_effects_configure(mel_effects *effects,
     effects->duck_release_s = clean.duck_release_s;
     effects->duck_seq_local = atomic_load_explicit(&effects->duck_seq,
                                                     memory_order_acquire);
-    memset(effects->delay_l, 0, (size_t)effects->delay_cap * sizeof(float));
-    memset(effects->delay_r, 0, (size_t)effects->delay_cap * sizeof(float));
-    memset(effects->chorus_l, 0, (size_t)effects->chorus_cap * sizeof(float));
-    memset(effects->chorus_r, 0, (size_t)effects->chorus_cap * sizeof(float));
+    memset(effects->stage_buffers, 0,
+           stage_buffer_floats(effects) * sizeof(float));
     return MEL_OK;
 }
 
@@ -196,15 +208,16 @@ static void stage_chorus(mel_effects *effects, float *stereo, uint32_t frames,
     if (depth_samples > (float)(cap / 2u - 2u))
         depth_samples = (float)(cap / 2u - 2u);
     if (depth_samples < 1.0f) depth_samples = 1.0f;
-    for (uint32_t i = 0; i < frames; ++i) {
-        float l = mel_sanitize(stereo[(size_t)i * 2u]);
-        float r = mel_sanitize(stereo[(size_t)i * 2u + 1u]);
+    float *p = stereo;
+    for (uint32_t i = 0; i < frames; ++i, p += 2) {
+        float l = mel_sanitize(p[0]);
+        float r = mel_sanitize(p[1]);
         effects->chorus_phase += 0.25f * dt;
         if (effects->chorus_phase >= 1.0f) effects->chorus_phase -= 1.0f;
         const float lfo_l = 0.5f + 0.5f * sinf(
-            (float)(2.0 * M_PI) * effects->chorus_phase);
+            MEL_TWO_PI * effects->chorus_phase);
         const float lfo_r = 0.5f + 0.5f * sinf(
-            (float)(2.0 * M_PI) * (effects->chorus_phase + 0.25f));
+            MEL_TWO_PI * (effects->chorus_phase + 0.25f));
         const float dl = 1.0f + lfo_l * depth_samples;
         const float dr = 1.0f + lfo_r * depth_samples;
         const float wet_l = chorus_read(effects->chorus_l, cap,
@@ -217,8 +230,8 @@ static void stage_chorus(mel_effects *effects, float *stereo, uint32_t frames,
         const float mix = cfg->chorus_mix;
         l = l * (1.0f - mix) + wet_l * mix;
         r = r * (1.0f - mix) + wet_r * mix;
-        stereo[(size_t)i * 2u] = mel_sanitize(l);
-        stereo[(size_t)i * 2u + 1u] = mel_sanitize(r);
+        p[0] = mel_sanitize(l);
+        p[1] = mel_sanitize(r);
     }
 }
 
@@ -232,9 +245,10 @@ static void stage_delay(mel_effects *effects, float *stereo, uint32_t frames) {
                                         (float)effects->sample_rate + 0.5f);
     if (delay_samples < 1u) delay_samples = 1u;
     if (delay_samples >= cap) delay_samples = cap - 1u;
-    for (uint32_t i = 0; i < frames; ++i) {
-        float l = mel_sanitize(stereo[(size_t)i * 2u]);
-        float r = mel_sanitize(stereo[(size_t)i * 2u + 1u]);
+    float *p = stereo;
+    for (uint32_t i = 0; i < frames; ++i, p += 2) {
+        float l = mel_sanitize(p[0]);
+        float r = mel_sanitize(p[1]);
         const uint32_t read_pos =
             (effects->delay_pos + cap - delay_samples) % cap;
         const float dl = effects->delay_l[read_pos];
@@ -246,8 +260,8 @@ static void stage_delay(mel_effects *effects, float *stereo, uint32_t frames) {
         effects->delay_pos = (effects->delay_pos + 1u) % cap;
         l = mel_sanitize(l + dl * cfg->delay_mix);
         r = mel_sanitize(r + dr * cfg->delay_mix);
-        stereo[(size_t)i * 2u] = l;
-        stereo[(size_t)i * 2u + 1u] = r;
+        p[0] = l;
+        p[1] = r;
     }
 }
 
@@ -290,15 +304,14 @@ static void stage_duck(mel_effects *effects, float *stereo, uint32_t frames,
     if (effects->duck_amount <= 0.0f) return;
     const float release = effects->duck_release_s > 0.001f
         ? effects->duck_release_s : 0.001f;
-    for (uint32_t i = 0; i < frames; ++i) {
+    float *p = stereo;
+    for (uint32_t i = 0; i < frames; ++i, p += 2) {
         effects->duck_amount *= expf(-dt / release);
         if (effects->duck_amount < 0.00001f) effects->duck_amount = 0.0f;
         const float attenuation =
             1.0f - effects->duck_amount * cfg->duck_depth;
-        stereo[(size_t)i * 2u] =
-            mel_sanitize(stereo[(size_t)i * 2u] * attenuation);
-        stereo[(size_t)i * 2u + 1u] =
-            mel_sanitize(stereo[(size_t)i * 2u + 1u] * attenuation);
+        p[0] = mel_sanitize(p[0] * attenuation);
+        p[1] = mel_sanitize(p[1] * attenuation);
     }
 }
 
@@ -307,11 +320,12 @@ static void stage_drive(mel_effects *effects, float *stereo, uint32_t frames) {
     if (drive <= 1.0001f) return;
     const float norm = tanhf(drive);
     if (!(norm > 0.0f)) return;
-    for (uint32_t i = 0; i < frames; ++i) {
-        float l = mel_sanitize(stereo[(size_t)i * 2u]);
-        float r = mel_sanitize(stereo[(size_t)i * 2u + 1u]);
-        stereo[(size_t)i * 2u] = mel_sanitize(tanhf(l * drive) / norm);
-        stereo[(size_t)i * 2u + 1u] = mel_sanitize(tanhf(r * drive) / norm);
+    float *p = stereo;
+    for (uint32_t i = 0; i < frames; ++i, p += 2) {
+        const float l = mel_sanitize(p[0]);
+        const float r = mel_sanitize(p[1]);
+        p[0] = mel_sanitize(tanhf(l * drive) / norm);
+        p[1] = mel_sanitize(tanhf(r * drive) / norm);
     }
 }
 
@@ -322,9 +336,10 @@ static void stage_compressor(mel_effects *effects, float *stereo,
         cfg->compressor_threshold <= 0.0f)
         return;
     const float env_coeff = 1.0f - expf(-dt / 0.01f);
-    for (uint32_t i = 0; i < frames; ++i) {
-        float l = mel_sanitize(stereo[(size_t)i * 2u]);
-        float r = mel_sanitize(stereo[(size_t)i * 2u + 1u]);
+    float *p = stereo;
+    for (uint32_t i = 0; i < frames; ++i, p += 2) {
+        float l = mel_sanitize(p[0]);
+        float r = mel_sanitize(p[1]);
         const float env = fmaxf(fabsf(l), fabsf(r));
         effects->comp_env += (env - effects->comp_env) * env_coeff;
         if (effects->comp_env > cfg->compressor_threshold &&
@@ -336,8 +351,8 @@ static void stage_compressor(mel_effects *effects, float *stereo,
             l *= gain_red;
             r *= gain_red;
         }
-        stereo[(size_t)i * 2u] = mel_sanitize(l);
-        stereo[(size_t)i * 2u + 1u] = mel_sanitize(r);
+        p[0] = mel_sanitize(l);
+        p[1] = mel_sanitize(r);
     }
 }
 

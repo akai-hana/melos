@@ -6,9 +6,6 @@
 #include <math.h>
 #include <string.h>
 
-int mel_internal_prepare_spatial_slots(mel_runtime *runtime,
-                                       mel_render_ctx *ctx);
-
 static void reset_state(mel_runtime *runtime, uint32_t seed) {
     mel_internal_clear_voices(runtime);
     mel_internal_pending_clear(runtime);
@@ -62,7 +59,7 @@ int mel_internal_render(mel_runtime *runtime, float *stereo_out,
     ctx.source_info = source_info;
     ctx.frames = frames;
     ctx.next_slot = 0;
-    mel_internal_drain_queue(runtime, frame_index, anchor_ns, frames, paused);
+    mel_internal_drain_queue(runtime, frame_index, anchor_ns, paused);
     if (frames == 0) {
         mel_internal_publish_diagnostics(runtime);
         return MEL_OK;

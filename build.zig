@@ -3,14 +3,49 @@ const std = @import("std");
 
 const c_flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror" };
 
-const core_sources = [_][]const u8{
-    "src/mel_util.c",
-    "src/mel_runtime.c",
-    "src/mel_events.c",
-    "src/mel_voice.c",
-    "src/mel_mix.c",
-    "src/mel_synth.c",
-};
+const manifest_text = @embedFile("sources.manifest");
+
+fn manifestValue(comptime key: []const u8) []const u8 {
+    return comptime blk: {
+        @setEvalBranchQuota(10000);
+        var lines = std.mem.tokenizeScalar(u8, manifest_text, '\n');
+        while (lines.next()) |raw_line| {
+            const line = std.mem.trim(u8, raw_line, " \t\r");
+            if (line.len == 0 or line[0] == '#') continue;
+            const sep = std.mem.indexOfAny(u8, line, " \t") orelse continue;
+            if (std.mem.eql(u8, line[0..sep], key)) {
+                break :blk std.mem.trim(u8, line[sep + 1 ..], " \t\r");
+            }
+        }
+        @compileError("missing sources.manifest key: " ++ key);
+    };
+}
+
+fn manifestPaths(comptime key: []const u8) []const []const u8 {
+    const value = comptime manifestValue(key);
+    return comptime blk: {
+        @setEvalBranchQuota(10000);
+        var count: usize = 0;
+        var count_it = std.mem.tokenizeAny(u8, value, " \t");
+        while (count_it.next() != null) count += 1;
+        var paths: [count][]const u8 = undefined;
+        var index: usize = 0;
+        var it = std.mem.tokenizeAny(u8, value, " \t");
+        while (it.next()) |path| : (index += 1) paths[index] = path;
+        const result = paths;
+        break :blk &result;
+    };
+}
+
+fn installManifestFiles(b: *std.Build, comptime key: []const u8,
+                        comptime dest_dir: []const u8) void {
+    for (manifestPaths(key)) |path| {
+        const name = std.fs.path.basename(path);
+        b.installFile(path, b.fmt("{s}/{s}", .{ dest_dir, name }));
+    }
+}
+
+const core_sources = manifestPaths("core");
 
 fn linkMath(module: *std.Build.Module, target: std.Build.ResolvedTarget) void {
     if (target.result.os.tag != .windows) {
@@ -62,7 +97,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     core_mod.addIncludePath(b.path("include"));
-    core_mod.addCSourceFiles(.{ .files = &core_sources, .flags = c_flags });
+    core_mod.addCSourceFiles(.{ .files = core_sources, .flags = c_flags });
     linkMath(core_mod, target);
     const melos_lib = b.addLibrary(.{
         .name = "melos",
@@ -70,7 +105,7 @@ pub fn build(b: *std.Build) void {
         .root_module = core_mod,
     });
     b.installArtifact(melos_lib);
-    melos_lib.installHeader(b.path("include/mel.h"), "mel.h");
+    melos_lib.installHeader(b.path(manifestPaths("header_core")[0]), "mel.h");
 
     // Translated C headers for the Zig bindings.
     const translate_core = b.addTranslateC(.{
@@ -101,8 +136,7 @@ pub fn build(b: *std.Build) void {
         });
         score_mod.addIncludePath(b.path("include"));
         score_mod.addIncludePath(b.path("src"));
-        const score_sources = [_][]const u8{"src/mel_score.c"};
-        score_mod.addCSourceFiles(.{ .files = &score_sources, .flags = c_flags });
+        score_mod.addCSourceFiles(.{ .files = manifestPaths("score"), .flags = c_flags });
         score_mod.linkLibrary(melos_lib);
         linkMath(score_mod, target);
         const lib = b.addLibrary(.{
@@ -111,8 +145,8 @@ pub fn build(b: *std.Build) void {
             .root_module = score_mod,
         });
         b.installArtifact(lib);
-        lib.installHeader(b.path("include/mel_score.h"), "mel_score.h");
-        b.installFile("man/mel_score.3", "share/man/man3/mel_score.3");
+        lib.installHeader(b.path(manifestPaths("header_score")[0]), "mel_score.h");
+        installManifestFiles(b, "man_score", "share/man/man3");
         mel_score_lib = lib;
 
         const translate_score = b.addTranslateC(.{
@@ -147,8 +181,7 @@ pub fn build(b: *std.Build) void {
         });
         effects_mod.addIncludePath(b.path("include"));
         effects_mod.addIncludePath(b.path("src"));
-        const effects_sources = [_][]const u8{"src/mel_effects.c"};
-        effects_mod.addCSourceFiles(.{ .files = &effects_sources, .flags = c_flags });
+        effects_mod.addCSourceFiles(.{ .files = manifestPaths("effects"), .flags = c_flags });
         effects_mod.linkLibrary(melos_lib);
         linkMath(effects_mod, target);
         const lib = b.addLibrary(.{
@@ -157,8 +190,8 @@ pub fn build(b: *std.Build) void {
             .root_module = effects_mod,
         });
         b.installArtifact(lib);
-        lib.installHeader(b.path("include/mel_effects.h"), "mel_effects.h");
-        b.installFile("man/mel_effects.3", "share/man/man3/mel_effects.3");
+        lib.installHeader(b.path(manifestPaths("header_effects")[0]), "mel_effects.h");
+        installManifestFiles(b, "man_effects", "share/man/man3");
         mel_effects_lib = lib;
 
         const translate_effects = b.addTranslateC(.{
@@ -184,12 +217,9 @@ pub fn build(b: *std.Build) void {
     }
 
     // Installed documentation and manpage.
-    b.installFile("man/mel.3", "share/man/man3/mel.3");
-    b.installFile("README.md", "share/doc/melos/README.md");
-    b.installFile("LICENSE", "share/doc/melos/LICENSE");
-    b.installFile("CHANGELOG.md", "share/doc/melos/CHANGELOG.md");
-    b.installFile("docs/VALIDATION.md", "share/doc/melos/docs/VALIDATION.md");
-    b.installFile("docs/STABILITY.md", "share/doc/melos/docs/STABILITY.md");
+    installManifestFiles(b, "man_core", "share/man/man3");
+    installManifestFiles(b, "docs_main", "share/doc/melos");
+    installManifestFiles(b, "docs_sub", "share/doc/melos/docs");
 
     const test_step = b.step("test", "Run C and Zig tests");
     const example_step = b.step("example", "Build bundled examples");
@@ -231,45 +261,41 @@ pub fn build(b: *std.Build) void {
 
         const core_libs = [_]*std.Build.Step.Compile{melos_lib};
 
-        const test_mel_sources = [_][]const u8{"tests/test_mel.c"};
         test_step.dependOn(&addCTest(
             b,
             target,
             optimize,
             "test_mel",
-            &test_mel_sources,
+            manifestPaths("test_mel"),
             &core_libs,
         ).step);
-        const neutral_sources = [_][]const u8{"tests/test_neutral_core.c"};
         test_step.dependOn(&addCTest(
             b,
             target,
             optimize,
             "test_neutral_core",
-            &neutral_sources,
+            manifestPaths("test_neutral_core"),
             &core_libs,
         ).step);
         if (mel_score_lib) |score_lib| {
-            var score_libs = [_]*std.Build.Step.Compile{ score_lib, melos_lib };
-            const score_sources = [_][]const u8{"tests/test_score.c"};
+            const score_libs = [_]*std.Build.Step.Compile{ score_lib, melos_lib };
             test_step.dependOn(&addCTest(
                 b,
                 target,
                 optimize,
                 "test_score",
-                &score_sources,
+                manifestPaths("test_score"),
                 &score_libs,
             ).step);
         }
         if (mel_effects_lib) |effects_lib| {
-            var effects_libs = [_]*std.Build.Step.Compile{ effects_lib, melos_lib };
-            const effects_sources = [_][]const u8{"tests/test_effects.c"};
+            const effects_libs = [_]*std.Build.Step.Compile{ effects_lib, melos_lib };
             test_step.dependOn(&addCTest(
                 b,
                 target,
                 optimize,
                 "test_effects",
-                &effects_sources,
+                manifestPaths("test_effects"),
                 &effects_libs,
             ).step);
         }
@@ -287,7 +313,7 @@ pub fn build(b: *std.Build) void {
         limits_exe.root_module.addIncludePath(b.path("include"));
         limits_exe.root_module.addIncludePath(b.path("src"));
         limits_exe.root_module.addCSourceFiles(.{
-            .files = &core_sources,
+            .files = core_sources,
             .flags = c_flags,
         });
         const limits_flags = [_][]const u8{
@@ -311,15 +337,13 @@ pub fn build(b: *std.Build) void {
         }
         if (enable_score) {
             limits_exe.root_module.addCMacro("MEL_TEST_WITH_SCORE", "1");
-            const limit_score = [_][]const u8{"src/mel_score.c"};
             limits_exe.root_module.addCSourceFiles(.{
-                .files = &limit_score,
+                .files = manifestPaths("score"),
                 .flags = c_flags,
             });
         }
-        const limits_test = [_][]const u8{"tests/test_limits_override.c"};
         limits_exe.root_module.addCSourceFiles(.{
-            .files = &limits_test,
+            .files = manifestPaths("test_limits_override"),
             .flags = c_flags,
         });
         linkMath(limits_exe.root_module, target);
@@ -330,8 +354,6 @@ pub fn build(b: *std.Build) void {
     }
 
     if (build_examples) {
-        const minimal_sources = [_][]const u8{"examples/minimal_synth.c"};
-        const custom_sources = [_][]const u8{"examples/custom_generator.c"};
         // Build the examples as standalone artifacts instead of running them.
         const ex1 = b.addExecutable(.{
             .name = "mel_example_minimal_synth",
@@ -343,7 +365,7 @@ pub fn build(b: *std.Build) void {
         });
         ex1.root_module.addIncludePath(b.path("include"));
         ex1.root_module.addCSourceFiles(.{
-            .files = &minimal_sources,
+            .files = manifestPaths("example_minimal"),
             .flags = c_flags,
         });
         ex1.root_module.linkLibrary(melos_lib);
@@ -360,17 +382,15 @@ pub fn build(b: *std.Build) void {
         });
         ex2.root_module.addIncludePath(b.path("include"));
         ex2.root_module.addCSourceFiles(.{
-            .files = &custom_sources,
+            .files = manifestPaths("example_custom"),
             .flags = c_flags,
         });
         ex2.root_module.linkLibrary(melos_lib);
         linkMath(ex2.root_module, target);
         example_step.dependOn(&ex2.step);
-        b.installFile("examples/minimal_synth.c", "share/doc/melos/examples/minimal_synth.c");
-        b.installFile("examples/custom_generator.c", "share/doc/melos/examples/custom_generator.c");
+        installManifestFiles(b, "examples_core", "share/doc/melos/examples");
 
         if (mel_score_lib != null and mel_effects_lib != null) {
-            const score_example_sources = [_][]const u8{"examples/score_effects.c"};
             const ex3 = b.addExecutable(.{
                 .name = "mel_example_score_effects",
                 .root_module = b.createModule(.{
@@ -381,7 +401,7 @@ pub fn build(b: *std.Build) void {
             });
             ex3.root_module.addIncludePath(b.path("include"));
             ex3.root_module.addCSourceFiles(.{
-                .files = &score_example_sources,
+                .files = manifestPaths("example_score_effects"),
                 .flags = c_flags,
             });
             ex3.root_module.linkLibrary(mel_score_lib.?);
@@ -390,7 +410,7 @@ pub fn build(b: *std.Build) void {
             linkMath(ex3.root_module, target);
             example_step.dependOn(&ex3.step);
             if (build_tests) test_step.dependOn(&ex3.step);
-            b.installFile("examples/score_effects.c", "share/doc/melos/examples/score_effects.c");
+            installManifestFiles(b, "examples_score_effects", "share/doc/melos/examples");
         }
         if (build_tests) {
             test_step.dependOn(&ex1.step);
@@ -399,7 +419,6 @@ pub fn build(b: *std.Build) void {
     }
 
     if (build_tools) {
-        const tool_sources = [_][]const u8{"tools/mel_bake.c"};
         const tool_exe = b.addExecutable(.{
             .name = "mel_bake",
             .root_module = b.createModule(.{
@@ -410,7 +429,7 @@ pub fn build(b: *std.Build) void {
         });
         tool_exe.root_module.addIncludePath(b.path("include"));
         tool_exe.root_module.addCSourceFiles(.{
-            .files = &tool_sources,
+            .files = manifestPaths("tool_bake"),
             .flags = c_flags,
         });
         tool_exe.root_module.linkLibrary(mel_score_lib.?);
@@ -420,7 +439,6 @@ pub fn build(b: *std.Build) void {
         b.installArtifact(tool_exe);
         tool_step.dependOn(&tool_exe.step);
 
-        const bench_sources = [_][]const u8{"tools/mel_bench.c"};
         const bench_exe = b.addExecutable(.{
             .name = "mel_bench",
             .root_module = b.createModule(.{
@@ -431,7 +449,7 @@ pub fn build(b: *std.Build) void {
         });
         bench_exe.root_module.addIncludePath(b.path("include"));
         bench_exe.root_module.addCSourceFiles(.{
-            .files = &bench_sources,
+            .files = manifestPaths("tool_bench"),
             .flags = c_flags,
         });
         bench_exe.root_module.linkLibrary(mel_effects_lib.?);

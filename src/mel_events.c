@@ -29,14 +29,13 @@ int mel_internal_post_event(mel_runtime *runtime, const mel_event *event) {
     mel_event clean;
     if (normalize_event(runtime, event, &clean) != MEL_OK)
         return MEL_ERR_INVALID;
-    mel_queued_event queued;
-    memset(&queued, 0, sizeof(queued));
-    queued.event = clean;
-    queued.generation = atomic_load_explicit(&runtime->generation,
-                                             memory_order_acquire);
-    const uint32_t pause_state = atomic_load_explicit(&runtime->pause_state,
-                                                      memory_order_acquire);
-    queued.epoch = mel_pause_epoch(pause_state);
+    const mel_queued_event queued = {
+        .event = clean,
+        .generation = atomic_load_explicit(&runtime->generation,
+                                           memory_order_acquire),
+        .epoch = mel_pause_epoch(atomic_load_explicit(
+            &runtime->pause_state, memory_order_acquire)),
+    };
     const uint32_t tail = atomic_load_explicit(&runtime->event_tail,
                                                memory_order_relaxed);
     const uint32_t head = atomic_load_explicit(&runtime->event_head,
@@ -82,15 +81,17 @@ static void pending_insert(mel_runtime *runtime, const mel_event *event,
 
 static void pending_pop(mel_runtime *runtime) {
     if (runtime->pending_count == 0) return;
-    for (uint32_t i = 1; i < runtime->pending_count; ++i)
-        runtime->pending[i - 1] = runtime->pending[i];
+    if (runtime->pending_count > 1) {
+        memmove(&runtime->pending[0], &runtime->pending[1],
+                (size_t)(runtime->pending_count - 1u) *
+                    sizeof(runtime->pending[0]));
+    }
     runtime->pending_count--;
     adjust_pending_count(runtime);
 }
 
 void mel_internal_drain_queue(mel_runtime *runtime, uint64_t frame_index,
-                              uint64_t anchor_ns, uint32_t frames, int paused) {
-    (void)frames;
+                              uint64_t anchor_ns, int paused) {
     uint32_t drained = 0;
     while (drained < MEL_DRAIN_BUDGET) {
         const uint32_t tail = atomic_load_explicit(&runtime->event_tail,

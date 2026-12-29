@@ -255,25 +255,23 @@ int main(int argc, char **argv) {
         fprintf(stderr, "mel_bake: create failed: %s\n", err);
         return 1;
     }
+    mel_effects *fx = NULL;
+    FILE *out = NULL;
+    int exit_code = 1;
     if (!register_demo_patches(rt, seed) || !configure_demo_score(rt)) {
         fprintf(stderr, "mel_bake: demo configuration failed\n");
-        mel_runtime_destroy(rt);
-        return 1;
+        goto cleanup;
     }
-    mel_effects *fx = configure_demo_effects(rt, rate);
+    fx = configure_demo_effects(rt, rate);
     if (!fx) {
         fprintf(stderr, "mel_bake: effects configuration failed\n");
-        mel_runtime_destroy(rt);
-        return 1;
+        goto cleanup;
     }
 
-    FILE *out = fopen(out_path, "wb");
+    out = fopen(out_path, "wb");
     if (!out || !write_wav_header(out, rate, frames, use_float)) {
-        if (out) fclose(out);
         fprintf(stderr, "mel_bake: could not write %s\n", out_path);
-        mel_effects_destroy(fx);
-        mel_runtime_destroy(rt);
-        return 1;
+        goto cleanup;
     }
 
     const uint32_t block = 512u;
@@ -292,18 +290,23 @@ int main(int argc, char **argv) {
         index += n;
     }
     if (fclose(out) != 0) ok = 0;
+    out = NULL;
 
     mel_runtime_stats stats;
     mel_runtime_get_stats(rt, &stats);
-    mel_effects_destroy(fx);
-    mel_runtime_destroy(rt);
     if (!ok) {
         fprintf(stderr, "mel_bake: could not write %s\n", out_path);
-        return 1;
+        goto cleanup;
     }
     printf("mel_bake: wrote %s (%u frames, %u Hz, active_voices=%u, "
            "dropped_events=%llu)\n",
            out_path, frames, rate, stats.active_voices,
            (unsigned long long)stats.dropped_events);
-    return 0;
+    exit_code = 0;
+
+cleanup:
+    if (out) fclose(out);
+    if (fx) mel_effects_destroy(fx);
+    mel_runtime_destroy(rt);
+    return exit_code;
 }

@@ -23,6 +23,22 @@ set(MEL_ABI_VERSION "${CMAKE_MATCH_1}")
 
 project(melos VERSION ${MEL_VERSION} LANGUAGES C)
 
+# Source, test, example, header, manpage, and documentation lists live in one
+# manifest shared with build.zig.
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/sources.manifest" _mel_manifest_lines)
+foreach(_mel_line IN LISTS _mel_manifest_lines)
+    string(STRIP "${_mel_line}" _mel_line)
+    if(_mel_line STREQUAL "" OR _mel_line MATCHES "^#")
+        continue()
+    endif()
+    if(NOT _mel_line MATCHES "^([A-Za-z0-9_]+)[ \t]+(.+)$")
+        message(FATAL_ERROR "Malformed sources.manifest line: ${_mel_line}")
+    endif()
+    set(_mel_key "${CMAKE_MATCH_1}")
+    string(REGEX REPLACE "[ \t]+" ";" _mel_items "${CMAKE_MATCH_2}")
+    set(MEL_MANIFEST_${_mel_key} "${_mel_items}")
+endforeach()
+
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
@@ -82,14 +98,7 @@ if(MEL_SAMPLE_RATE_MIN GREATER MEL_SAMPLE_RATE_MAX)
     message(FATAL_ERROR "MEL_SAMPLE_RATE_MIN must not exceed MEL_SAMPLE_RATE_MAX")
 endif()
 
-set(MEL_CORE_SOURCES
-    src/mel_util.c
-    src/mel_runtime.c
-    src/mel_events.c
-    src/mel_voice.c
-    src/mel_mix.c
-    src/mel_synth.c
-)
+set(MEL_CORE_SOURCES ${MEL_MANIFEST_core})
 
 function(mel_configure_target target)
     target_compile_features(${target} PUBLIC c_std_11)
@@ -134,12 +143,12 @@ if(NOT MSVC)
 endif()
 
 set(MEL_INSTALL_TARGETS melos)
-set(MEL_INSTALL_PUBLIC_HEADERS include/mel.h)
-set(MEL_INSTALL_MAN_PAGES man/mel.3)
-set(MEL_INSTALL_EXAMPLES examples/minimal_synth.c examples/custom_generator.c)
+set(MEL_INSTALL_PUBLIC_HEADERS ${MEL_MANIFEST_header_core})
+set(MEL_INSTALL_MAN_PAGES ${MEL_MANIFEST_man_core})
+set(MEL_INSTALL_EXAMPLES ${MEL_MANIFEST_examples_core})
 
 if(MEL_ENABLE_SCORE)
-    add_library(mel_score src/mel_score.c)
+    add_library(mel_score ${MEL_MANIFEST_score})
     add_library(mel::mel_score ALIAS mel_score)
     mel_configure_target(mel_score)
     target_include_directories(mel_score PUBLIC
@@ -153,12 +162,12 @@ if(MEL_ENABLE_SCORE)
         target_compile_definitions(mel_score INTERFACE MEL_USING_SHARED)
     endif()
     list(APPEND MEL_INSTALL_TARGETS mel_score)
-    list(APPEND MEL_INSTALL_PUBLIC_HEADERS include/mel_score.h)
-    list(APPEND MEL_INSTALL_MAN_PAGES man/mel_score.3)
+    list(APPEND MEL_INSTALL_PUBLIC_HEADERS ${MEL_MANIFEST_header_score})
+    list(APPEND MEL_INSTALL_MAN_PAGES ${MEL_MANIFEST_man_score})
 endif()
 
 if(MEL_ENABLE_EFFECTS)
-    add_library(mel_effects src/mel_effects.c)
+    add_library(mel_effects ${MEL_MANIFEST_effects})
     add_library(mel::mel_effects ALIAS mel_effects)
     mel_configure_target(mel_effects)
     target_include_directories(mel_effects PUBLIC
@@ -172,12 +181,12 @@ if(MEL_ENABLE_EFFECTS)
         target_compile_definitions(mel_effects INTERFACE MEL_USING_SHARED)
     endif()
     list(APPEND MEL_INSTALL_TARGETS mel_effects)
-    list(APPEND MEL_INSTALL_PUBLIC_HEADERS include/mel_effects.h)
-    list(APPEND MEL_INSTALL_MAN_PAGES man/mel_effects.3)
+    list(APPEND MEL_INSTALL_PUBLIC_HEADERS ${MEL_MANIFEST_header_effects})
+    list(APPEND MEL_INSTALL_MAN_PAGES ${MEL_MANIFEST_man_effects})
 endif()
 
 if(MEL_ENABLE_SCORE AND MEL_ENABLE_EFFECTS)
-    list(APPEND MEL_INSTALL_EXAMPLES examples/score_effects.c)
+    list(APPEND MEL_INSTALL_EXAMPLES ${MEL_MANIFEST_examples_score_effects})
 endif()
 
 if(MEL_ENABLE_ECHEIA)
@@ -193,7 +202,7 @@ if(MEL_ENABLE_ECHEIA)
     set(ECHEIA_ENABLE_ALSA OFF CACHE STRING "" FORCE)
     add_subdirectory("${MEL_ECHEIA_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/echeia_dep" EXCLUDE_FROM_ALL)
 
-    add_library(mel_echeia integrations/echeia/mel_echeia.c)
+    add_library(mel_echeia ${MEL_MANIFEST_echeia})
     add_library(mel::mel_echeia ALIAS mel_echeia)
     mel_configure_target(mel_echeia)
     target_include_directories(mel_echeia PUBLIC
@@ -210,20 +219,20 @@ if(MEL_ENABLE_ECHEIA)
         target_compile_definitions(mel_echeia PRIVATE MEL_ECHEIA_BUILDING_SHARED)
         target_compile_definitions(mel_echeia INTERFACE MEL_USING_SHARED)
     endif()
-    list(APPEND MEL_INSTALL_PUBLIC_HEADERS integrations/echeia/mel_echeia.h)
-    list(APPEND MEL_INSTALL_MAN_PAGES man/mel_echeia.3)
-    list(APPEND MEL_INSTALL_EXAMPLES examples/echeia_adapter.c)
+    list(APPEND MEL_INSTALL_PUBLIC_HEADERS ${MEL_MANIFEST_header_echeia})
+    list(APPEND MEL_INSTALL_MAN_PAGES ${MEL_MANIFEST_man_echeia})
+    list(APPEND MEL_INSTALL_EXAMPLES ${MEL_MANIFEST_examples_echeia})
 endif()
 
 if(MEL_BUILD_TOOLS)
     if(NOT MEL_ENABLE_SCORE OR NOT MEL_ENABLE_EFFECTS)
         message(FATAL_ERROR "MEL_BUILD_TOOLS=ON requires MEL_ENABLE_SCORE=ON and MEL_ENABLE_EFFECTS=ON")
     endif()
-    add_executable(mel_bake tools/mel_bake.c)
+    add_executable(mel_bake ${MEL_MANIFEST_tool_bake})
     mel_configure_target(mel_bake)
     target_link_libraries(mel_bake PRIVATE mel_score mel_effects melos)
 
-    add_executable(mel_bench tools/mel_bench.c)
+    add_executable(mel_bench ${MEL_MANIFEST_tool_bench})
     mel_configure_target(mel_bench)
     target_link_libraries(mel_bench PRIVATE mel_effects melos)
 
@@ -250,22 +259,22 @@ if(MEL_BUILD_TOOLS)
 endif()
 
 if(MEL_BUILD_EXAMPLES)
-    add_executable(mel_example_minimal_synth examples/minimal_synth.c)
+    add_executable(mel_example_minimal_synth ${MEL_MANIFEST_example_minimal})
     mel_configure_target(mel_example_minimal_synth)
     target_link_libraries(mel_example_minimal_synth PRIVATE melos)
 
-    add_executable(mel_example_custom_generator examples/custom_generator.c)
+    add_executable(mel_example_custom_generator ${MEL_MANIFEST_example_custom})
     mel_configure_target(mel_example_custom_generator)
     target_link_libraries(mel_example_custom_generator PRIVATE melos)
 
     if(MEL_ENABLE_SCORE AND MEL_ENABLE_EFFECTS)
-        add_executable(mel_example_score_effects examples/score_effects.c)
+        add_executable(mel_example_score_effects ${MEL_MANIFEST_example_score_effects})
         mel_configure_target(mel_example_score_effects)
         target_link_libraries(mel_example_score_effects PRIVATE mel_score mel_effects melos)
     endif()
 
     if(MEL_ENABLE_ECHEIA)
-        add_executable(mel_example_echeia_adapter examples/echeia_adapter.c)
+        add_executable(mel_example_echeia_adapter ${MEL_MANIFEST_example_echeia})
         mel_configure_target(mel_example_echeia_adapter)
         target_link_libraries(mel_example_echeia_adapter PRIVATE mel_echeia)
     endif()
@@ -274,25 +283,25 @@ endif()
 if(MEL_BUILD_TESTS)
     enable_testing()
 
-    add_executable(test_mel tests/test_mel.c)
+    add_executable(test_mel ${MEL_MANIFEST_test_mel})
     mel_configure_target(test_mel)
     target_link_libraries(test_mel PRIVATE melos)
     add_test(NAME test_mel COMMAND test_mel)
 
-    add_executable(test_neutral_core tests/test_neutral_core.c)
+    add_executable(test_neutral_core ${MEL_MANIFEST_test_neutral_core})
     mel_configure_target(test_neutral_core)
     target_link_libraries(test_neutral_core PRIVATE melos)
     add_test(NAME test_neutral_core COMMAND test_neutral_core)
 
     if(MEL_ENABLE_SCORE)
-        add_executable(test_score tests/test_score.c)
+        add_executable(test_score ${MEL_MANIFEST_test_score})
         mel_configure_target(test_score)
         target_link_libraries(test_score PRIVATE mel_score melos)
         add_test(NAME test_score COMMAND test_score)
     endif()
 
     if(MEL_ENABLE_EFFECTS)
-        add_executable(test_effects tests/test_effects.c)
+        add_executable(test_effects ${MEL_MANIFEST_test_effects})
         mel_configure_target(test_effects)
         target_link_libraries(test_effects PRIVATE mel_effects melos)
         add_test(NAME test_effects COMMAND test_effects)
@@ -300,7 +309,7 @@ if(MEL_BUILD_TESTS)
 
     if(UNIX AND NOT APPLE AND NOT BUILD_SHARED_LIBS AND
        CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
-        add_executable(test_no_alloc tests/test_no_alloc.c)
+        add_executable(test_no_alloc ${MEL_MANIFEST_test_no_alloc})
         mel_configure_target(test_no_alloc)
         target_link_libraries(test_no_alloc PRIVATE melos)
         if(MEL_ENABLE_SCORE)
@@ -337,9 +346,9 @@ if(MEL_BUILD_TESTS)
         MEL_SAMPLE_RATE_MAX=96000
         MEL_DEFAULT_BLOCK_FRAMES=16
     )
-    set(MEL_LIMITS_TEST_SOURCES ${MEL_CORE_SOURCES} tests/test_limits_override.c)
+    set(MEL_LIMITS_TEST_SOURCES ${MEL_CORE_SOURCES} ${MEL_MANIFEST_test_limits_override})
     if(MEL_ENABLE_SCORE)
-        list(APPEND MEL_LIMITS_TEST_SOURCES src/mel_score.c)
+        list(APPEND MEL_LIMITS_TEST_SOURCES ${MEL_MANIFEST_score})
         list(APPEND MEL_LIMITS_TEST_DEFS MEL_TEST_WITH_SCORE=1)
     endif()
     add_executable(test_limits_override ${MEL_LIMITS_TEST_SOURCES})
@@ -355,7 +364,7 @@ if(MEL_BUILD_TESTS)
     add_test(NAME test_limits_override COMMAND test_limits_override)
 
     if(MEL_ENABLE_ECHEIA)
-        add_executable(test_mel_echeia tests/test_mel_echeia.c)
+        add_executable(test_mel_echeia ${MEL_MANIFEST_test_mel_echeia})
         mel_configure_target(test_mel_echeia)
         target_link_libraries(test_mel_echeia PRIVATE mel_echeia echeia)
         add_test(NAME test_mel_echeia COMMAND test_mel_echeia)
@@ -416,9 +425,9 @@ if(MEL_ENABLE_ECHEIA)
 endif()
 install(FILES ${MEL_INSTALL_PUBLIC_HEADERS}
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-install(FILES LICENSE README.md CHANGELOG.md
+install(FILES ${MEL_MANIFEST_docs_main}
     DESTINATION "${CMAKE_INSTALL_DOCDIR}")
-install(FILES docs/VALIDATION.md docs/STABILITY.md
+install(FILES ${MEL_MANIFEST_docs_sub}
     DESTINATION "${CMAKE_INSTALL_DOCDIR}/docs")
 if(MEL_BUILD_EXAMPLES)
     install(FILES ${MEL_INSTALL_EXAMPLES}

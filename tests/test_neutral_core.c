@@ -1,16 +1,10 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 /* Compiled against core sources only (no score/effects/adapters). */
 #include "mel.h"
+#include "test_helpers.h"
 
 #include <math.h>
 #include <stdio.h>
-
-#define CHECK(cond) do { \
-    if (!(cond)) { \
-        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
-        return 1; \
-    } \
-} while (0)
 
 int main(void) {
     mel_runtime_config cfg;

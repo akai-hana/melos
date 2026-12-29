@@ -7,6 +7,7 @@
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 /* Internal cross-module helpers must remain linkable when the core and
  * optional modules are built as separate shared libraries. They are not part
@@ -30,6 +31,8 @@
 #define MEL_QUEUE_MASK (MEL_EVENT_QUEUE_CAPACITY - 1u)
 #define MEL_DENORMAL_FLOOR 1.0e-30f
 #define MEL_PRIORITY_HIGH_BOOST 10000
+#define MEL_PI 3.14159265358979323846
+#define MEL_TWO_PI ((float)(2.0 * MEL_PI))
 
 _Static_assert(MEL_EVENT_QUEUE_CAPACITY >= 2u &&
                (MEL_EVENT_QUEUE_CAPACITY & (MEL_EVENT_QUEUE_CAPACITY - 1u)) == 0u,
@@ -189,6 +192,14 @@ static inline float mel_clampf(float value, float lo, float hi) {
     return value < lo ? lo : (value > hi ? hi : value);
 }
 
+static inline void mel_set_error(char *err, size_t err_cap,
+                                 const char *message) {
+    if (err && err_cap) {
+        if (message) snprintf(err, err_cap, "%s", message);
+        else err[0] = '\0';
+    }
+}
+
 static inline float mel_sanitize(float value) {
     if (!(value == value)) return 0.0f;
     if (value > 3.402823466e+38f || value < -3.402823466e+38f) return 0.0f;
@@ -199,6 +210,15 @@ static inline float mel_sanitize(float value) {
 static inline int mel_isfinite(float value) {
     return !(value != value) && value <= 3.402823466e+38f &&
            value >= -3.402823466e+38f;
+}
+
+static inline int mel_in_range(float value, float lo, float hi) {
+    return mel_isfinite(value) && value >= lo && value <= hi;
+}
+
+static inline int mel_event_flags_valid(uint32_t flags) {
+    return (flags & ~(MEL_EVENT_FLAG_HIGH_PRIORITY |
+                      MEL_EVENT_FLAG_SPATIAL)) == 0;
 }
 
 static inline float mel_rand(uint32_t *state) {
@@ -241,18 +261,19 @@ int mel_internal_validate_event(const mel_event *event);
 mel_patch *mel_find_patch(mel_runtime *runtime, uint32_t id);
 MEL_INTERNAL_API const mel_patch *mel_find_patch_const(const mel_runtime *runtime, uint32_t id);
 const mel_sample *mel_find_sample(const mel_runtime *runtime, uint32_t id);
+mel_sample *mel_find_sample_mut(mel_runtime *runtime, uint32_t id);
 
 int mel_internal_post_event(mel_runtime *runtime, const mel_event *event);
 void mel_internal_drain_queue(mel_runtime *runtime, uint64_t frame_index,
-                              uint64_t anchor_ns, uint32_t frames, int paused);
+                              uint64_t anchor_ns, int paused);
 void mel_internal_pending_clear(mel_runtime *runtime);
 void mel_internal_apply_pending(mel_runtime *runtime, uint64_t abs_frame,
                                 mel_render_ctx *ctx);
 
 void mel_internal_clear_voices(mel_runtime *runtime);
 uint32_t mel_internal_count_active(const mel_runtime *runtime);
-int mel_internal_prepare_spatial_slots(mel_runtime *runtime,
-                                       mel_render_ctx *ctx);
+void mel_internal_prepare_spatial_slots(mel_runtime *runtime,
+                                        mel_render_ctx *ctx);
 int mel_internal_start_voice(mel_runtime *runtime, const mel_patch *patch,
                              const mel_event *event, mel_render_ctx *ctx);
 MEL_INTERNAL_API int mel_internal_trigger_event(mel_runtime *runtime,

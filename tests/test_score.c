@@ -1,16 +1,10 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "mel.h"
 #include "mel_score.h"
+#include "test_helpers.h"
 
 #include <stdio.h>
 #include <string.h>
-
-#define CHECK(cond) do { \
-    if (!(cond)) { \
-        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
-        return 1; \
-    } \
-} while (0)
 
 typedef struct cb_state {
     int calls;

@@ -6,6 +6,11 @@
 #include <math.h>
 #include <string.h>
 
+static void note_dropped_voice(mel_runtime *runtime) {
+    atomic_fetch_add_explicit(&runtime->dropped_voices, 1,
+                              memory_order_relaxed);
+}
+
 static uint32_t diag_begin_write(mel_voice_diag *diag) {
     const uint32_t sequence = atomic_load_explicit(&diag->sequence,
                                                     memory_order_relaxed);
@@ -31,10 +36,39 @@ static void clear_voice_diag_fields(mel_voice_diag *diag) {
         atomic_store_explicit(&diag->position_bits[i], 0, memory_order_relaxed);
 }
 
-static void clear_voice_diag(mel_voice_diag *diag) {
+static void publish_active_voice_diag(mel_voice_diag *diag,
+                                      const mel_voice *voice) {
+    atomic_store_explicit(&diag->active, 1, memory_order_relaxed);
+    atomic_store_explicit(&diag->patch_id, voice->patch_id,
+                          memory_order_relaxed);
+    atomic_store_explicit(&diag->bus, voice->bus, memory_order_relaxed);
+    atomic_store_explicit(&diag->flags, voice->flags, memory_order_relaxed);
+    atomic_store_explicit(&diag->block_source,
+                          voice->block_source >= 0
+                              ? (uint32_t)voice->block_source : UINT32_MAX,
+                          memory_order_relaxed);
+    atomic_store_explicit(&diag->priority, voice->priority,
+                          memory_order_relaxed);
+    const float level = mel_clampf(
+        fabsf(mel_sanitize(voice->last_l)), 0.0f, 1.0e6f);
+    atomic_store_explicit(&diag->level_bits, mel_float_bits(level),
+                          memory_order_relaxed);
+    for (uint32_t p = 0; p < 3; ++p)
+        atomic_store_explicit(&diag->position_bits[p],
+                              mel_float_bits(voice->position[p]),
+                              memory_order_relaxed);
+}
+
+static void publish_voice_diag(mel_voice_diag *diag, const mel_voice *voice,
+                               int active) {
     const uint32_t sequence = diag_begin_write(diag);
-    clear_voice_diag_fields(diag);
+    if (active) publish_active_voice_diag(diag, voice);
+    else clear_voice_diag_fields(diag);
     diag_end_write(diag, sequence);
+}
+
+static void clear_voice_diag(mel_voice_diag *diag) {
+    publish_voice_diag(diag, NULL, 0);
 }
 
 void mel_internal_init_diagnostics(mel_runtime *runtime) {
@@ -117,8 +151,8 @@ static void remove_spatial_slot(mel_runtime *runtime, mel_render_ctx *ctx,
     ctx->next_slot--;
 }
 
-int mel_internal_prepare_spatial_slots(mel_runtime *runtime,
-                                       mel_render_ctx *ctx) {
+void mel_internal_prepare_spatial_slots(mel_runtime *runtime,
+                                        mel_render_ctx *ctx) {
     if (ctx->split) {
         if (ctx->source_info && ctx->max_sources > 0 && ctx->frames > 0)
             memset(ctx->source_info, 0,
@@ -129,8 +163,7 @@ int mel_internal_prepare_spatial_slots(mel_runtime *runtime,
             if (voice->active && voice->spatial) {
                 if (!assign_spatial_slot(ctx, voice, i)) {
                     voice->active = 0;
-                    atomic_fetch_add_explicit(&runtime->dropped_voices, 1,
-                                              memory_order_relaxed);
+                    note_dropped_voice(runtime);
                 }
             }
         }
@@ -138,57 +171,53 @@ int mel_internal_prepare_spatial_slots(mel_runtime *runtime,
         for (uint32_t i = 0; i < runtime->max_voices; ++i)
             runtime->voices[i].block_source = -1;
     }
-    return 0;
 }
 
-int mel_internal_start_voice(mel_runtime *runtime, const mel_patch *patch,
-                             const mel_event *event, mel_render_ctx *ctx) {
-    const mel_sample *sample = NULL;
-    if (patch->kind == MEL_PATCH_SAMPLE) {
-        sample = mel_find_sample(runtime, patch->params.sample.sample_id);
-        if (!sample) {
-            atomic_fetch_add_explicit(&runtime->dropped_voices, 1,
-                                      memory_order_relaxed);
-            return 0;
-        }
-    }
-
-    int64_t candidate_priority = (int64_t)event->priority;
+static int32_t event_voice_priority(const mel_event *event) {
+    int64_t candidate = (int64_t)event->priority;
     if (event->flags & MEL_EVENT_FLAG_HIGH_PRIORITY)
-        candidate_priority += MEL_PRIORITY_HIGH_BOOST;
-    if (candidate_priority > INT32_MAX) candidate_priority = INT32_MAX;
-    if (candidate_priority < INT32_MIN) candidate_priority = INT32_MIN;
-    const int32_t priority = (int32_t)candidate_priority;
+        candidate += MEL_PRIORITY_HIGH_BOOST;
+    if (candidate > INT32_MAX) return INT32_MAX;
+    if (candidate < INT32_MIN) return INT32_MIN;
+    return (int32_t)candidate;
+}
 
-    int slot = -1;
+static int find_free_voice(const mel_runtime *runtime) {
     for (uint32_t i = 0; i < runtime->max_voices; ++i) {
-        if (!runtime->voices[i].active) {
-            slot = (int)i;
-            break;
-        }
+        if (!runtime->voices[i].active) return (int)i;
     }
-    if (slot < 0) {
-        int victim = -1;
-        for (uint32_t i = 0; i < runtime->max_voices; ++i) {
-            const mel_voice *v = &runtime->voices[i];
-            if (!v->active) continue;
-            if (victim < 0 ||
-                v->priority < runtime->voices[victim].priority ||
-                (v->priority == runtime->voices[victim].priority &&
-                 v->serial < runtime->voices[victim].serial)) {
-                victim = (int)i;
-            }
-        }
-        if (victim < 0 || priority <= runtime->voices[victim].priority) {
-            atomic_fetch_add_explicit(&runtime->dropped_voices, 1,
-                                      memory_order_relaxed);
-            return 0;
-        }
-        slot = victim;
-    }
+    return -1;
+}
 
-    mel_voice *voice = &runtime->voices[slot];
-    const int32_t old_block_source = voice->block_source;
+static int find_victim_voice(const mel_runtime *runtime) {
+    int victim = -1;
+    for (uint32_t i = 0; i < runtime->max_voices; ++i) {
+        const mel_voice *voice = &runtime->voices[i];
+        if (!voice->active) continue;
+        if (victim < 0 ||
+            voice->priority < runtime->voices[victim].priority ||
+            (voice->priority == runtime->voices[victim].priority &&
+             voice->serial < runtime->voices[victim].serial)) {
+            victim = (int)i;
+        }
+    }
+    return victim;
+}
+
+static int select_voice_slot(mel_runtime *runtime, int32_t priority) {
+    const int free_slot = find_free_voice(runtime);
+    if (free_slot >= 0) return free_slot;
+    const int victim = find_victim_voice(runtime);
+    if (victim < 0 || priority <= runtime->voices[victim].priority) {
+        note_dropped_voice(runtime);
+        return -1;
+    }
+    return victim;
+}
+
+static void init_voice_fields(mel_runtime *runtime, mel_voice *voice,
+                              const mel_patch *patch, const mel_event *event,
+                              const mel_sample *sample, int32_t priority) {
     memset(voice, 0, sizeof(*voice));
     voice->active = 1;
     voice->spatial = ((event->flags & MEL_EVENT_FLAG_SPATIAL) != 0) ||
@@ -241,64 +270,63 @@ int mel_internal_start_voice(mel_runtime *runtime, const mel_patch *patch,
             break;
     }
     for (uint32_t i = 0; i < 3; ++i) voice->position[i] = event->position[i];
+}
+
+static int place_spatial_voice(mel_runtime *runtime, mel_voice *voice,
+                               uint32_t slot, int32_t old_block_source,
+                               mel_render_ctx *ctx) {
     if (voice->spatial && ctx && ctx->split) {
         if (old_block_source >= 0 &&
             (uint32_t)old_block_source < ctx->next_slot &&
             (uint32_t)old_block_source < ctx->max_sources &&
             ctx->dry_mono && ctx->source_info && ctx->frames > 0 &&
-            ctx->source_info[old_block_source].voice_index == (uint32_t)slot) {
-            write_spatial_slot(ctx, voice, (uint32_t)slot,
-                               (uint32_t)old_block_source);
-        } else {
-            if (old_block_source >= 0)
-                remove_spatial_slot(runtime, ctx,
-                                    (uint32_t)old_block_source);
-            if (!assign_spatial_slot(ctx, voice, (uint32_t)slot)) {
-                voice->active = 0;
-                atomic_fetch_add_explicit(&runtime->dropped_voices, 1,
-                                          memory_order_relaxed);
-                return 0;
-            }
+            ctx->source_info[old_block_source].voice_index == slot) {
+            write_spatial_slot(ctx, voice, slot, (uint32_t)old_block_source);
+            return 1;
         }
-    } else {
-        if (old_block_source >= 0 && ctx && ctx->split)
+        if (old_block_source >= 0)
             remove_spatial_slot(runtime, ctx, (uint32_t)old_block_source);
-        voice->block_source = -1;
+        if (!assign_spatial_slot(ctx, voice, slot)) {
+            voice->active = 0;
+            note_dropped_voice(runtime);
+            return 0;
+        }
+        return 1;
     }
+    if (old_block_source >= 0 && ctx && ctx->split)
+        remove_spatial_slot(runtime, ctx, (uint32_t)old_block_source);
+    voice->block_source = -1;
     return 1;
+}
+
+int mel_internal_start_voice(mel_runtime *runtime, const mel_patch *patch,
+                             const mel_event *event, mel_render_ctx *ctx) {
+    const mel_sample *sample = NULL;
+    if (patch->kind == MEL_PATCH_SAMPLE) {
+        sample = mel_find_sample(runtime, patch->params.sample.sample_id);
+        if (!sample) {
+            note_dropped_voice(runtime);
+            return 0;
+        }
+    }
+
+    const int32_t priority = event_voice_priority(event);
+    const int slot = select_voice_slot(runtime, priority);
+    if (slot < 0) return 0;
+
+    mel_voice *voice = &runtime->voices[slot];
+    const int32_t old_block_source = voice->block_source;
+    init_voice_fields(runtime, voice, patch, event, sample, priority);
+    return place_spatial_voice(runtime, voice, (uint32_t)slot,
+                               old_block_source, ctx);
 }
 
 void mel_internal_publish_diagnostics(mel_runtime *runtime) {
     uint32_t active_count = 0;
-    for (uint32_t i = 0; i < MEL_MAX_VOICES; ++i) {
-        mel_voice_diag *diag = &runtime->diag[i];
-        if (i < runtime->max_voices && runtime->voices[i].active) {
-            const mel_voice *v = &runtime->voices[i];
-            active_count++;
-            const uint32_t sequence = diag_begin_write(diag);
-            atomic_store_explicit(&diag->active, 1, memory_order_relaxed);
-            atomic_store_explicit(&diag->patch_id, v->patch_id,
-                                  memory_order_relaxed);
-            atomic_store_explicit(&diag->bus, v->bus, memory_order_relaxed);
-            atomic_store_explicit(&diag->flags, v->flags, memory_order_relaxed);
-            atomic_store_explicit(&diag->block_source,
-                                  v->block_source >= 0 ? (uint32_t)v->block_source
-                                                       : UINT32_MAX,
-                                  memory_order_relaxed);
-            atomic_store_explicit(&diag->priority, v->priority,
-                                  memory_order_relaxed);
-            const float level = mel_clampf(
-                fabsf(mel_sanitize(v->last_l)), 0.0f, 1.0e6f);
-            atomic_store_explicit(&diag->level_bits, mel_float_bits(level),
-                                  memory_order_relaxed);
-            for (uint32_t p = 0; p < 3; ++p)
-                atomic_store_explicit(&diag->position_bits[p],
-                                      mel_float_bits(v->position[p]),
-                                      memory_order_relaxed);
-            diag_end_write(diag, sequence);
-        } else {
-            clear_voice_diag(diag);
-        }
+    for (uint32_t i = 0; i < runtime->max_voices; ++i) {
+        const int active = runtime->voices[i].active;
+        if (active) active_count++;
+        publish_voice_diag(&runtime->diag[i], &runtime->voices[i], active);
     }
     atomic_store_explicit(&runtime->active_voice_count, active_count,
                           memory_order_release);
