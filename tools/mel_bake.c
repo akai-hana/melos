@@ -1,4 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
+#if defined(_MSC_VER)
+#define _CRT_SECURE_NO_WARNINGS
+#endif
 /*
  * Deterministic offline bake tool for a caller-defined Melos demo score.
  * Emits interleaved stereo 16-bit PCM WAV (or 32-bit float WAV with --float).
