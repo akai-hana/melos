@@ -27,7 +27,7 @@ fn buildRuntime(rate: u32) !*melos.Runtime {
 }
 
 test "binding version, limits and messages" {
-    try std.testing.expectEqualStrings("1.0.1", melos.version_string);
+    try std.testing.expectEqualStrings("1.0.2", melos.version_string);
     try std.testing.expectEqual(@as(u32, 3), melos.abi_version);
     const limits = melos.getLimits();
     try std.testing.expectEqual(melos.max_voices, limits.max_voices);

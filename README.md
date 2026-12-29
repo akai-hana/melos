@@ -6,7 +6,7 @@ optional sequencing, effects, and Echeia transport integration. It is a neutral
 library with no host-application, game-engine, music-theory, OS audio backend,
 or mandatory codec dependency.
 
-**Release status:** version 1.0.1, core ABI version 3 (`MEL_ABI_VERSION`).
+**Release status:** version 1.0.2, core ABI version 3 (`MEL_ABI_VERSION`).
 This release establishes the stable 1.x public API and ABI 3 baseline; see
 [`docs/STABILITY.md`](docs/STABILITY.md). The core builds and runs without any
 optional module or adapter. Reference-host CPU results and the exact

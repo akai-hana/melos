@@ -1,6 +1,6 @@
 # API and ABI stability policy
 
-Melos 1.0.1 is the current patch release of the 1.x API and ABI version 3
+Melos 1.0.2 is the current patch release of the 1.x API and ABI version 3
 (`MEL_ABI_VERSION`); 1.0.0 was the first stable release. The public C API
 and ABI 3 layout are the released baseline for the 1.x series: no breaking
 API or ABI changes are planned within

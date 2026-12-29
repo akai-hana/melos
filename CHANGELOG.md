@@ -3,6 +3,22 @@
 All notable changes to Melos are documented here. The project follows semantic
 versioning; the public C ABI is versioned with `MEL_ABI_VERSION`.
 
+## 1.0.2 - 2026-12-29
+
+Patch release with internal simplification and build/test deduplication. No
+public API, ABI, behavior, or documented error-string changes.
+
+### Changes
+
+- Bumped version to 1.0.2.
+- Simplified and split internal modules for readability while preserving
+  deterministic, allocation-free rendering behavior.
+- Added `sources.manifest` to deduplicate source, test, example, tool, header,
+  documentation, and manual-page lists between CMake and Zig builds.
+- Split the core test suite into focused files with shared test helpers.
+- Added `_CRT_SECURE_NO_WARNINGS` for MSVC in `tools/mel_bake.c` to fix the
+  strict shared-tools CI build.
+
 ## 1.0.1 - 2026-12-28
 
 Patch release with documentation and packaging polish.
